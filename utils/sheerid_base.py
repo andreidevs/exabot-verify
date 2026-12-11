@@ -1455,8 +1455,16 @@ class BaseSheerIDVerifier:
         left the email step; ``None`` means the caller should post the token.
         """
         report("Opening the link inside SheerID's email in the browser.")
+        # A short, uneven pause matches a person reading the email before clicking.
+        # Instant navigation after the message arrives is a common fraud signal,
+        # even on a residential proxy.
+        human_pause(2.5, 6.0)
         try:
+            if hasattr(self._browser, "_refresh_cookies"):
+                self._browser._refresh_cookies()
             self._browser.goto(link)
+            # Let the page settle before we read the verification state.
+            human_pause(1.0, 2.5)
         except Exception as exc:
             logger.warning("Could not open the email link in the browser: %s", exc)
             return None
@@ -1890,30 +1898,43 @@ class BaseSheerIDVerifier:
         self._require_step_success(f"Step '{collect_step}'", payload, status)
         self._email_submitted_now = True
         if payload.get("currentStep") == "emailLoop":
-            # The mail went to the address just submitted. If that address is a
-            # school domain (no inbox yet) and temporary mail is enabled, open
-            # an inbox and ask SheerID to send the confirmation there instead.
-            if self.inbox is None and temp_email.is_enabled():
-                first = ""
-                last = ""
-                if isinstance(body, dict):
-                    first = (body.get("firstName") or "").strip()
-                    last = (body.get("lastName") or "").strip()
-                inbox_address = self.prepare_email_inbox(first, last)
-                if inbox_address:
-                    moved = self._override_email_loop_address(inbox_address)
-                    if moved is not None:
-                        self.email_loop_address = inbox_address
-                        if moved.get("currentStep") != "emailLoop":
-                            return moved, status
-                        # Still at emailLoop: the message should arrive in the
-                        # temporary inbox; finish it from there.
-                        payload = self._complete_email_loop()
-                        return payload, status
-                    logger.warning(
-                        "SheerID refused to move the email loop to the temporary "
-                        "inbox; falling back to cancel"
-                    )
+            # School-domain address was submitted (no inbox yet). Matching
+            # university domains are often allowed to skip the loop; try that
+            # first. Only if cancel is refused do we open a temporary inbox
+            # and move the confirmation there (TEMP_EMAIL_ENABLED=1).
+            if self.inbox is None:
+                try:
+                    cancelled = self._skip_email_loop()
+                    if isinstance(cancelled, dict) and cancelled.get("currentStep") not in (
+                        None,
+                        "emailLoop",
+                        "error",
+                    ):
+                        return cancelled, status
+                except SheerIDStepError:
+                    # SheerID closed the verification or refused; fall through
+                    # to the temporary-inbox path when it is still usable.
+                    pass
+                if temp_email.is_enabled():
+                    first = ""
+                    last = ""
+                    if isinstance(body, dict):
+                        first = (body.get("firstName") or "").strip()
+                        last = (body.get("lastName") or "").strip()
+                    inbox_address = self.prepare_email_inbox(first, last)
+                    if inbox_address:
+                        moved = self._override_email_loop_address(inbox_address)
+                        if moved is not None:
+                            self.email_loop_address = inbox_address
+                            if moved.get("currentStep") != "emailLoop":
+                                return moved, status
+                            # Still at emailLoop: finish from the temporary inbox.
+                            payload = self._complete_email_loop()
+                            return payload, status
+                        logger.warning(
+                            "SheerID refused to move the email loop to the temporary "
+                            "inbox; falling back to cancel"
+                        )
             # Existing path: read from the (already prepared) inbox or cancel.
             payload = self._complete_email_loop()
         return payload, status
