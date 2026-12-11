@@ -590,11 +590,15 @@ class BaseSheerIDVerifier:
                 self.exit_country = country
                 self.exit_org = org
                 self.exit_asn = org
-                # timezone from ipinfo
+                # Сохраняем уже заданный часовой пояс браузера/школы; из ipinfo берём только если не задан.
                 tz = ipinfo.get("timezone") or ""
                 from . import sheerid_browser
 
-                self.timezone = sheerid_browser.timezone_for_region(tz)
+                browser_tz = getattr(getattr(self, "_browser", None), "timezone_id", None)
+                if browser_tz:
+                    self.timezone = browser_tz
+                elif not getattr(self, "timezone", None):
+                    self.timezone = sheerid_browser.timezone_for_region(tz)
                 logger.info(
                     "preflight ok: ip=%s country=%s org=%s session=%s",
                     ip,

@@ -449,6 +449,23 @@ class BrowserOriginGuardTests(unittest.TestCase):
         self.assertNotIn("248144", record.msg)
         self.assertNotIn("6b1c4f35b5c43a7ead99fb22", record.msg)
 
+    def test_timezone_for_region_preserves_us_iana_timezones(self):
+        self.assertEqual(
+            sheerid_browser.timezone_for_region("America/Phoenix"), "America/Phoenix"
+        )
+        self.assertEqual(
+            sheerid_browser.timezone_for_region("phoenix"), "America/Phoenix"
+        )
+        self.assertEqual(
+            sheerid_browser.timezone_for_region("America/Denver"), "America/Denver"
+        )
+        self.assertEqual(
+            sheerid_browser.timezone_for_region("America/Detroit"), "America/Detroit"
+        )
+        self.assertEqual(
+            sheerid_browser.timezone_for_region("Pacific/Honolulu"), "Pacific/Honolulu"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

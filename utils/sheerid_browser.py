@@ -97,13 +97,31 @@ def pick_viewport() -> Dict[str, int]:
 
 
 def timezone_for_region(region: str) -> str:
-    region = (region or "").strip().lower()
-    if region in TIMEZONE_BY_REGION:
-        return TIMEZONE_BY_REGION[region]
-    # Best-effort mapping from a timezone string.
-    if "los_angeles" in region or "pacific" in region:
+    raw = (region or "").strip()
+    low = raw.lower()
+    if low in TIMEZONE_BY_REGION:
+        return TIMEZONE_BY_REGION[low]
+    # Точное совпадение с известными IANA-зонами штатов США (без учёта регистра).
+    known_iana = {tz.lower(): tz for tz in STATE_TIMEZONE.values()}
+    if low in known_iana:
+        return known_iana[low]
+    if "phoenix" in low:
+        return "America/Phoenix"
+    if "denver" in low or "mountain" in low:
+        return "America/Denver"
+    if "boise" in low:
+        return "America/Boise"
+    if "detroit" in low:
+        return "America/Detroit"
+    if "indianapolis" in low:
+        return "America/Indiana/Indianapolis"
+    if "anchorage" in low or "alaska" in low:
+        return "America/Anchorage"
+    if "honolulu" in low or "hawaii" in low:
+        return "Pacific/Honolulu"
+    if "los_angeles" in low or "pacific" in low:
         return "America/Los_Angeles"
-    if "chicago" in region or "central" in region:
+    if "chicago" in low or "central" in low:
         return "America/Chicago"
     return "America/New_York"
 
