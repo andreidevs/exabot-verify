@@ -375,6 +375,23 @@ async def _handle_standard_verification(
     # pre-checks and for the whole verification, all on the same worker thread
     # outside the asyncio event loop (required by Playwright Sync API).
     verifier = verifier_class(verification_id)
+    # Reuse the sticky proxy session from /createsession, if the user has one.
+    try:
+        from utils import proxy_session
+
+        sticky = proxy_session.get_session(update.effective_user.id)
+        if sticky:
+            verifier.session_id = sticky["session_id"]
+            verifier.lock_session = True
+            if sticky.get("state"):
+                verifier.set_target_state(sticky["state"])
+            logger.info(
+                "Using sticky proxy session %s for user %s",
+                sticky["session_id"][:8],
+                update.effective_user.id,
+            )
+    except Exception as exc:
+        logger.warning("Sticky session lookup failed: %s", exc)
     charged = False
     early_reply: Optional[str] = None
     processing_msg = None
@@ -402,7 +419,8 @@ async def _handle_standard_verification(
                         verifier.close()
                     except Exception:
                         pass
-                    verifier.session_id = None
+                    if not getattr(verifier, "lock_session", False):
+                        verifier.session_id = None
                     verifier._browser = None
             if last_exc is not None:
                 early_reply = f"Browser unavailable: {last_exc}"
@@ -978,3 +996,52 @@ async def getV4Code_command(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 async def check_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
     """Handle /check command - fetch the status of any verification."""
     await _handle_status_query(update, context, db, "/check")
+
+
+async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Create a sticky proxy session and send the browser proxy to the user."""
+    if await reject_group_command(update):
+        return
+    user_id = update.effective_user.id
+    state = ""
+    if context.args:
+        state = context.args[0].strip().lower()[:2]
+    from utils import proxy_session
+    import httpx
+
+    record = proxy_session.create_session(user_id, state)
+    proxy = record.get("proxy") or ""
+    if not proxy:
+        await update.message.reply_text(
+            "Proxy is not configured. Set SHEERID_PROXY in .env first."
+        )
+        return
+    parts = proxy_session.proxy_parts(proxy)
+    ip_line = "IP check failed"
+    try:
+        with httpx.Client(proxy=proxy, timeout=20.0) as client:
+            data = client.get("https://ipinfo.io/json").json()
+        ip_line = (
+            "IP: " + str(data.get("ip") or "?") + "\n"
+            "Org: " + str(data.get("org") or "?") + "\n"
+            "Region: " + str(data.get("region") or "?") + " / " + str(data.get("country") or "?")
+        )
+    except Exception as exc:
+        ip_line = "IP check failed: " + str(exc)
+    lines = [
+        "Sticky proxy session created (10 min).",
+        "Use this proxy in your browser, open the SheerID link, then run /verify.",
+        "The bot will use the same session.",
+        "",
+        "Host: " + parts["host"],
+        "Port: " + parts["port"],
+        "User: " + parts["username"],
+        "Pass: " + parts["password"],
+        "",
+        "URL:",
+        parts["url"],
+        "",
+        ip_line,
+        "Session: " + record["session_id"][:16],
+    ]
+    await update.message.reply_text("\n".join(lines))

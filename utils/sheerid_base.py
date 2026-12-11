@@ -173,6 +173,7 @@ class BaseSheerIDVerifier:
         self._browser = None
         self._browser_ua = ""
         self.session_id = None
+        self.lock_session = False
         self.exit_ip = None
         self._last_exit_ip_check_ts = 0.0
         self.exit_country = None
@@ -275,7 +276,8 @@ class BaseSheerIDVerifier:
             last_pre_error = None
             pre_ok = False
             for pre_attempt in range(max_attempts):
-                if pre_attempt > 0 or not getattr(self, "session_id", None):
+                locked = bool(getattr(self, "lock_session", False))
+                if not locked and (pre_attempt > 0 or not getattr(self, "session_id", None)):
                     self.session_id = uuid.uuid4().hex
                 self._apply_session_proxy()
                 pre = self._fetch_ipinfo()
