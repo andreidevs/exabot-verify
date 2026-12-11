@@ -852,14 +852,22 @@ class SheerIDBrowser:
         )
         return int(result.get("status") or 0), result.get("text") or ""
 
+    # Временные коды обрыва прокси/шлюза, при которых имеет смысл повторить запрос.
+    TRANSIENT_PROXY_STATUSES = frozenset({502, 503, 504, 520, 521, 522, 523, 524})
+
     def post_json(
-        self, url: str, body: Optional[Dict], timeout_ms: int = 90000
+        self,
+        url: str,
+        body: Optional[Dict],
+        timeout_ms: int = 90000,
+        max_in_page_attempts: int = 2,
     ) -> Tuple[object, int]:
         """POST JSON from inside the open page and return (data, status).
 
         The POST runs as a page ``fetch`` first, so Chromium writes the
         cookies and the client hints itself and ``page.on('request')`` can
-        report them. When that fails, ``page.request.post`` is the fallback.
+        report them. Transient proxy drops (``Failed to fetch`` / 502 / 522)
+        are retried before falling back to ``page.request.post``.
         The page stays open.
         """
         if self.page is None:
@@ -868,6 +876,7 @@ class SheerIDBrowser:
         on_target_origin = self.ensure_origin(url, timeout_ms=timeout_ms)
         before = self.page.url
         target = url.split("?")[0]
+        target_origin = _url_origin(url)
         sent: Dict[str, str] = {}
         used_fallback = False
 
@@ -884,41 +893,89 @@ class SheerIDBrowser:
             except Exception:
                 return
 
-        self.page.on("request", remember)
-        try:
-            if on_target_origin:
-                try:
-                    status, text = self._fetch_in_page(url, payload, timeout_ms)
-                except Exception as exc:
-                    sent.clear()
-                    used_fallback = True
+        def _fallback_post() -> Tuple[int, str]:
+            last_status = 0
+            last_text = ""
+            for fb_attempt in range(2):
+                if fb_attempt > 0:
                     logger.warning(
-                        "In-page POST завершился ошибкой (%s) на странице %s; откат на page.request",
-                        exc,
-                        self.page.url,
+                        "Fallback page.request вернул HTTP %s; повтор через 2с",
+                        last_status,
                     )
-                    response = self.page.request.post(
-                        url,
-                        data=payload,
-                        headers=self._browser_headers(url),
-                        timeout=timeout_ms,
-                    )
-                    status = int(response.status)
-                    text = response.text()
-            else:
-                used_fallback = True
-                logger.warning(
-                    "In-page POST пропущен: страница находится на чужом домене (%s); отправка через page.request",
-                    self.page.url,
-                )
+                    time.sleep(2.0)
                 response = self.page.request.post(
                     url,
                     data=payload,
                     headers=self._browser_headers(url),
                     timeout=timeout_ms,
                 )
-                status = int(response.status)
-                text = response.text()
+                last_status = int(response.status)
+                last_text = response.text()
+                if last_status not in self.TRANSIENT_PROXY_STATUSES:
+                    return last_status, last_text
+            return last_status, last_text
+
+        self.page.on("request", remember)
+        try:
+            if on_target_origin:
+                status = 0
+                text = ""
+                last_exc: Optional[Exception] = None
+                attempts = max(1, int(max_in_page_attempts))
+                for attempt in range(attempts):
+                    if attempt > 0:
+                        sent.clear()
+                        time.sleep(2.5)
+                        if not self.ensure_origin(url, timeout_ms=timeout_ms):
+                            break
+                    try:
+                        status, text = self._fetch_in_page(url, payload, timeout_ms)
+                        last_exc = None
+                        if (
+                            status in self.TRANSIENT_PROXY_STATUSES
+                            and attempt + 1 < attempts
+                        ):
+                            logger.warning(
+                                "In-page POST вернул HTTP %s (попытка %d/%d); повтор",
+                                status,
+                                attempt + 1,
+                                attempts,
+                            )
+                            continue
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        sent.clear()
+                        still_same_origin = (
+                            not target_origin
+                            or _url_origin(getattr(self.page, "url", "")) == target_origin
+                        )
+                        if still_same_origin and attempt + 1 < attempts:
+                            logger.warning(
+                                "In-page POST завершился ошибкой (%s, попытка %d/%d) на %s; повтор через 2.5с",
+                                exc,
+                                attempt + 1,
+                                attempts,
+                                self.page.url,
+                            )
+                            continue
+                        break
+                if last_exc is not None:
+                    sent.clear()
+                    used_fallback = True
+                    logger.warning(
+                        "In-page POST завершился ошибкой (%s) на странице %s; откат на page.request",
+                        last_exc,
+                        self.page.url,
+                    )
+                    status, text = _fallback_post()
+            else:
+                used_fallback = True
+                logger.warning(
+                    "In-page POST пропущен: страница находится на чужом домене (%s); отправка через page.request",
+                    self.page.url,
+                )
+                status, text = _fallback_post()
         finally:
             try:
                 self.page.remove_listener("request", remember)

@@ -2441,6 +2441,26 @@ class BaseSheerIDVerifier:
             "status": data,
         }
 
+    TRANSIENT_PROXY_STATUSES = frozenset({502, 503, 504, 520, 521, 522, 523, 524})
+
+    def _reopen_browser_on_fresh_proxy(self) -> bool:
+        """Закрыть браузер и открыть его заново на новой sticky-сессии прокси (в том же штате)."""
+        import uuid
+
+        old_browser = getattr(self, "_browser", None)
+        headless = bool(getattr(old_browser, "headless", False))
+        self._browser = None
+        if old_browser is not None:
+            try:
+                old_browser.close()
+            except Exception:
+                pass
+        self.session_id = uuid.uuid4().hex
+        self.exit_ip = None
+        self._last_exit_ip_check_ts = 0.0
+        self._apply_session_proxy()
+        return self.open_browser(headless=headless)
+
     def _send_request(
         self,
         method: str,
@@ -2494,18 +2514,74 @@ class BaseSheerIDVerifier:
             and self._browser is not None
             and step_name
         ):
-            if "collectStudentPersonalInfo" in url and self.captcha_token:
-                if hasattr(self._browser, "ensure_origin"):
-                    self._browser.ensure_origin(url)
-                self._browser.inject_captcha_token(self.captcha_token)
-            before = time.perf_counter()
-            data, status = self._browser.post_json(url, body)
-            logger.info(
-                "Browser step %s took %.1fs (HTTP %s)",
-                url.rsplit("/", 1)[-1],
-                time.perf_counter() - before,
-                status,
+            def _do_browser_post() -> Tuple[object, int]:
+                if "collectStudentPersonalInfo" in url and self.captcha_token:
+                    if hasattr(self._browser, "ensure_origin"):
+                        self._browser.ensure_origin(url)
+                    self._browser.inject_captcha_token(self.captcha_token)
+                before_ts = time.perf_counter()
+                res_data, res_status = self._browser.post_json(url, body)
+                logger.info(
+                    "Browser step %s took %.1fs (HTTP %s)",
+                    url.rsplit("/", 1)[-1],
+                    time.perf_counter() - before_ts,
+                    res_status,
+                )
+                return res_data, res_status
+
+            last_post_exc: Optional[Exception] = None
+            data: object = {}
+            status: int = 0
+            try:
+                data, status = _do_browser_post()
+            except Exception as exc:
+                last_post_exc = exc
+
+            # Если пир прокси оборвал соединение (522/502/504 или транспортная ошибка),
+            # пробуем один раз переоткрыть браузер на новом пире и проверить статус сессии.
+            should_recover = (
+                use_network_retry
+                and bool(getattr(self, "proxy", ""))
+                and (
+                    last_post_exc is not None
+                    or status in self.TRANSIENT_PROXY_STATUSES
+                )
             )
+            if should_recover:
+                logger.warning(
+                    "Браузерный шаг %s оборвался (%s); переоткрываю браузер на новом пире прокси",
+                    step_name,
+                    last_post_exc if last_post_exc is not None else f"HTTP {status}",
+                )
+                try:
+                    self._reopen_browser_on_fresh_proxy()
+                    # Сначала проверяем состояние у SheerID: вдруг первый POST успел дойти до обрыва.
+                    try:
+                        state, st_status = self._verification_state()
+                    except Exception:
+                        state, st_status = None, None
+                    if st_status == 200 and isinstance(state, dict):
+                        cur = state.get("currentStep")
+                        if cur and cur != step_name:
+                            logger.info(
+                                "После смены пира шаг %s уже продвинулся до %s; повторный POST не нужен",
+                                step_name,
+                                cur,
+                            )
+                            return state, 200
+                    return _do_browser_post()
+                except Exception as rec_exc:
+                    logger.error(
+                        "Не удалось восстановить браузерный шаг %s на новом пире: %s",
+                        step_name,
+                        rec_exc,
+                    )
+                    if last_post_exc is not None:
+                        raise last_post_exc
+                    return data, status
+
+            if last_post_exc is not None:
+                raise last_post_exc
             return data, status
         extra = {"Content-Type": "application/json"}
         if getattr(self, "_display_url", None):

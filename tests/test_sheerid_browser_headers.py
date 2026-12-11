@@ -466,6 +466,51 @@ class BrowserOriginGuardTests(unittest.TestCase):
             sheerid_browser.timezone_for_region("Pacific/Honolulu"), "Pacific/Honolulu"
         )
 
+    def test_post_json_retries_transient_failed_to_fetch_on_same_origin(self):
+        browser = sheerid_browser.SheerIDBrowser("abc123", self.OFFER_URL)
+        browser._context = _FakeContext([{"name": "sid", "value": "1"}])
+        attempts = {"count": 0}
+
+        def eval_handler(script, arg):
+            if isinstance(arg, dict) and arg.get("url") == self.API_URL:
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise RuntimeError("TypeError: Failed to fetch")
+                return {"status": 200, "text": '{"currentStep":"emailLoop"}'}
+            return {}
+
+        browser.page = _FakePage(self.OFFER_URL, evaluate_handler=eval_handler)
+
+        with patch("utils.sheerid_browser.time.sleep"):
+            data, status = browser.post_json(self.API_URL, {"firstName": "Ada"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"currentStep": "emailLoop"})
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(browser.page.request.calls, [])
+
+    def test_post_json_retries_transient_522_status(self):
+        browser = sheerid_browser.SheerIDBrowser("abc123", self.OFFER_URL)
+        browser._context = _FakeContext([{"name": "sid", "value": "1"}])
+        responses = [
+            {"status": 522, "text": "Proxy timeout"},
+            {"status": 200, "text": '{"currentStep":"emailLoop"}'},
+        ]
+
+        def eval_handler(script, arg):
+            if isinstance(arg, dict) and arg.get("url") == self.API_URL:
+                return responses.pop(0)
+            return {}
+
+        browser.page = _FakePage(self.OFFER_URL, evaluate_handler=eval_handler)
+
+        with patch("utils.sheerid_browser.time.sleep"):
+            data, status = browser.post_json(self.API_URL, {"firstName": "Ada"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"currentStep": "emailLoop"})
+        self.assertEqual(responses, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -652,6 +652,81 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
                 )
             )
 
+    def test_send_request_recovers_browser_522_by_reopening_on_fresh_proxy(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id="abc",
+            program_id="prog",
+            proxy="http://user-test:pass@gate.decodo.com:7000",
+        )
+        self.addCleanup(verifier.close)
+        post_calls = []
+        reopened = []
+
+        class FakeBrowser:
+            headless = True
+
+            def __init__(self, reply):
+                self._reply = reply
+
+            def post_json(self, url, body):
+                post_calls.append(url)
+                return self._reply
+
+            def close(self):
+                pass
+
+        verifier._browser = FakeBrowser(("<html>522</html>", 522))
+
+        def fake_reopen():
+            reopened.append(True)
+            verifier._browser = FakeBrowser(({"currentStep": "emailLoop"}, 200))
+            return True
+
+        verifier._reopen_browser_on_fresh_proxy = fake_reopen
+        verifier._verification_state = lambda: ({"currentStep": "collectStudentPersonalInfo"}, 200)
+
+        data, status = verifier._send_request(
+            "POST",
+            "https://services.sheerid.com/rest/v2/verification/abc/step/collectStudentPersonalInfo",
+            {"firstName": "Ada"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["currentStep"], "emailLoop")
+        self.assertEqual(reopened, [True])
+        self.assertEqual(len(post_calls), 2)
+
+    def test_send_request_skips_duplicate_post_if_step_already_advanced_after_522(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id="abc",
+            program_id="prog",
+            proxy="http://user-test:pass@gate.decodo.com:7000",
+        )
+        self.addCleanup(verifier.close)
+        post_calls = []
+
+        class FakeBrowser:
+            headless = True
+
+            def post_json(self, url, body):
+                post_calls.append(url)
+                return ("<html>522</html>", 522)
+
+            def close(self):
+                pass
+
+        verifier._browser = FakeBrowser()
+        verifier._reopen_browser_on_fresh_proxy = lambda: True
+        verifier._verification_state = lambda: ({"currentStep": "emailLoop"}, 200)
+
+        data, status = verifier._send_request(
+            "POST",
+            "https://services.sheerid.com/rest/v2/verification/abc/step/collectStudentPersonalInfo",
+            {"firstName": "Ada"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["currentStep"], "emailLoop")
+        self.assertEqual(len(post_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
