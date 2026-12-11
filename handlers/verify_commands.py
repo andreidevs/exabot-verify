@@ -1010,10 +1010,19 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
         return
     parts = proxy_session.proxy_parts(proxy)
     if isinstance(data, dict):
+        detected = proxy_session.state_from_region(str(data.get("region") or ""))
+        if detected and not state:
+            updated = proxy_session.remember_state(user_id, detected)
+            if updated:
+                record = updated
+                proxy = record.get("proxy") or proxy
+                parts = proxy_session.proxy_parts(proxy)
+                state = detected
         ip_line = (
             "IP: " + str(data.get("ip") or "?") + "\n"
             "Org: " + str(data.get("org") or "?") + "\n"
-            "Region: " + str(data.get("region") or "?") + " / " + str(data.get("country") or "?")
+            "Region: " + str(data.get("region") or "?") + " / " + str(data.get("country") or "?") + "\n"
+            "Saved state: " + (state or "unknown")
         )
         if note:
             ip_line += "\nWarning: " + note

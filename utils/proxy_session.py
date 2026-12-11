@@ -216,6 +216,7 @@ def apply_to_verifier(verifier, user_id: int) -> Optional[Dict]:
     state = (sticky.get("state") or "").strip().lower()[:2]
     if state:
         verifier.set_target_state(state)
+        _lock_school(verifier, state)
     else:
         # Сбрасываем штат случайного вуза из __init__, чтобы прокси совпал с /createsession.
         verifier.target_state = ""
@@ -250,3 +251,65 @@ def proxy_parts(proxy_url: str) -> Dict[str, str]:
         "password": password,
         "url": proxy_url,
     }
+
+
+REGION_TO_STATE = {
+    "alabama": "al", "alaska": "ak", "arizona": "az", "arkansas": "ar",
+    "california": "ca", "colorado": "co", "connecticut": "ct", "delaware": "de",
+    "florida": "fl", "georgia": "ga", "hawaii": "hi", "idaho": "id",
+    "illinois": "il", "indiana": "in", "iowa": "ia", "kansas": "ks",
+    "kentucky": "ky", "louisiana": "la", "maine": "me", "maryland": "md",
+    "massachusetts": "ma", "michigan": "mi", "minnesota": "mn",
+    "mississippi": "ms", "missouri": "mo", "montana": "mt", "nebraska": "ne",
+    "nevada": "nv", "new hampshire": "nh", "new jersey": "nj",
+    "new mexico": "nm", "new york": "ny", "north carolina": "nc",
+    "north dakota": "nd", "ohio": "oh", "oklahoma": "ok", "oregon": "or",
+    "pennsylvania": "pa", "rhode island": "ri", "south carolina": "sc",
+    "south dakota": "sd", "tennessee": "tn", "texas": "tx", "utah": "ut",
+    "vermont": "vt", "virginia": "va", "washington": "wa",
+    "west virginia": "wv", "wisconsin": "wi", "wyoming": "wy",
+    "district of columbia": "dc",
+}
+
+
+def state_from_region(region: str) -> str:
+    key = (region or "").strip().lower()
+    if key in REGION_TO_STATE:
+        return REGION_TO_STATE[key]
+    if len(key) == 2 and key.isalpha():
+        return key
+    return ""
+
+
+def remember_state(user_id: int, state: str) -> Optional[Dict]:
+    """Store the exit-IP state and rebuild the proxy so later hops stay there."""
+    record = _SESSIONS.get(int(user_id))
+    if not record:
+        return None
+    state = (state or "").strip().lower()[:2]
+    if not state:
+        return record
+    record["state"] = state
+    record["proxy"] = build_proxy(record["session_id"], state)
+    return record
+
+
+def _lock_school(verifier, state: str) -> None:
+    """Pick a platform school in the sticky state so geo matches the proxy."""
+    import importlib
+    import random
+
+    try:
+        mod = importlib.import_module(verifier.__class__.__module__.rsplit(".", 1)[0] + ".config")
+        schools = getattr(mod, "SCHOOLS", {}) or {}
+    except Exception:
+        return
+    matches = [
+        sid for sid, school in schools.items()
+        if (school.get("state") or "").lower() == state
+    ]
+    if not matches:
+        return
+    chosen = random.choice(matches)
+    verifier._early_school_id = chosen
+    logger.info("Sticky geo locked school %s for state %s", chosen, state.upper())
