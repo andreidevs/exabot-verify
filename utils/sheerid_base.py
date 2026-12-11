@@ -401,17 +401,39 @@ class BaseSheerIDVerifier:
         """Alias for open_browser (the per-verification browser context)."""
         return self.open_browser(headless=headless)
 
-    def set_target_state(self, state: str) -> None:
-        """Set the US state the proxy and browser timezone should target.
+    # Маппинг двухбуквенного кода штата США в формат Decodo (Smartproxy): us_<state_name>.
+    DECODO_US_STATE_NAMES = {
+        "al": "us_alabama", "ak": "us_alaska", "az": "us_arizona", "ar": "us_arkansas",
+        "ca": "us_california", "co": "us_colorado", "ct": "us_connecticut", "de": "us_delaware",
+        "fl": "us_florida", "ga": "us_georgia", "hi": "us_hawaii", "id": "us_idaho",
+        "il": "us_illinois", "in": "us_indiana", "ia": "us_iowa", "ks": "us_kansas",
+        "ky": "us_kentucky", "la": "us_louisiana", "me": "us_maine", "md": "us_maryland",
+        "ma": "us_massachusetts", "mi": "us_michigan", "mn": "us_minnesota", "ms": "us_mississippi",
+        "mo": "us_missouri", "mt": "us_montana", "ne": "us_nebraska", "nv": "us_nevada",
+        "nh": "us_new_hampshire", "nj": "us_new_jersey", "nm": "us_new_mexico", "ny": "us_new_york",
+        "nc": "us_north_carolina", "nd": "us_north_dakota", "oh": "us_ohio", "ok": "us_oklahoma",
+        "or": "us_oregon", "pa": "us_pennsylvania", "ri": "us_rhode_island", "sc": "us_south_carolina",
+        "sd": "us_south_dakota", "tn": "us_tennessee", "tx": "us_texas", "ut": "us_utah",
+        "vt": "us_vermont", "va": "us_virginia", "wa": "us_washington", "wv": "us_west_virginia",
+        "wi": "us_wisconsin", "wy": "us_wyoming", "dc": "us_district_of_columbia",
+    }
 
-        Call this after the school is chosen and before the browser opens so
-        the exit IP and timezone match the school region.
-        """
-        self.target_state = (state or "").strip().lower()[:2]
-        school_tz = sheerid_browser.timezone_for_state(self.target_state)
+    def set_target_state(self, state: str) -> None:
+        """Задать штат США для таргетинга прокси и часового пояса браузера."""
+        from . import sheerid_browser
+
+        new_state = (state or "").strip().lower()[:2]
+        prev_state = getattr(self, "target_state", "")
+        self.target_state = new_state
+        school_tz = sheerid_browser.timezone_for_state(new_state)
         if school_tz:
             self.timezone = school_tz
-        if getattr(self, "session_id", None):
+        # Не меняем прокси у httpx после запуска Chromium, иначе они разойдутся по IP.
+        if (
+            getattr(self, "session_id", None)
+            and getattr(self, "_browser", None) is None
+            and (new_state != prev_state or not getattr(self, "_http_client_proxy", None))
+        ):
             self._apply_session_proxy()
 
     def _apply_session_proxy(self) -> None:
@@ -497,9 +519,17 @@ class BaseSheerIDVerifier:
                     username = f"{username}-session-{session_token}"
                 if "-sessionduration-" not in username:
                     username = f"{username}-sessionduration-10"
-                state = (getattr(self, "target_state", "") or "").lower()
-                if state and "-state-" not in username:
-                    username = f"{username}-state-{state}"
+                state_code = (getattr(self, "target_state", "") or "").lower()
+                decodo_state = self.DECODO_US_STATE_NAMES.get(state_code, "")
+                if decodo_state:
+                    if "-state-" in username:
+                        username = _re.sub(
+                            r"-state-[A-Za-z0-9_]+",
+                            f"-state-{decodo_state}",
+                            username,
+                        )
+                    else:
+                        username = f"{username}-state-{decodo_state}"
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
         self.proxy = base
@@ -1335,6 +1365,13 @@ class BaseSheerIDVerifier:
         self.inbox = None
         if inbox is None:
             return
+        closer = getattr(inbox, "close", None)
+        if callable(closer):
+            try:
+                closer()
+                return
+            except Exception:
+                pass
         client = getattr(inbox, "_client", None)
         if client is not None:
             try:
@@ -1946,11 +1983,9 @@ class BaseSheerIDVerifier:
         self._require_step_success(f"Step '{collect_step}'", payload, status)
         self._email_submitted_now = True
         if payload.get("currentStep") == "emailLoop":
-            # School-domain address was submitted (no inbox yet). Matching
-            # university domains are often allowed to skip the loop; try that
-            # first. Only if cancel is refused do we open a temporary inbox
-            # and move the confirmation there (TEMP_EMAIL_ENABLED=1).
-            if self.inbox is None:
+            # Если код вводит пользователь (email_token_provider), сразу запрашиваем его
+            # без попыток отменить шаг или подменить адрес на временный ящик.
+            if self.inbox is None and self.email_token_provider is None:
                 try:
                     cancelled = self._skip_email_loop()
                     if isinstance(cancelled, dict) and cancelled.get("currentStep") not in (
@@ -2102,6 +2137,10 @@ class BaseSheerIDVerifier:
             try:
                 if getattr(self, "_http_client", None) is not None:
                     self._http_client.close()
+            except Exception:
+                pass
+            try:
+                self._drop_inbox()
             except Exception:
                 pass
             try:

@@ -367,17 +367,54 @@ class SheerIDBrowser:
                 "timezone_id": self.timezone_id,
             }
             import platform as _platform
-            if _platform.system() == "Linux":
-                context_kwargs["user_agent"] = (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/136.0.0.0 Safari/537.36"
-                )
+            win_ua = (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/136.0.0.0 Safari/537.36"
+            )
+            use_windows_override = _platform.system() == "Linux"
+            if use_windows_override:
+                context_kwargs["user_agent"] = win_ua
             self._context = self._browser.new_context(**context_kwargs)
             # Must run on the context before new_page(), so every page starts
             # with the same UA-Data, platform and language.
             self._context.add_init_script(IDENTITY_SCRIPT)
             self.page = self._context.new_page()
+            # Синхронизируем HTTP-заголовки sec-ch-ua-platform с Windows UA через CDP,
+            # чтобы на проводе не уходила пара Windows UA + sec-ch-ua-platform="Linux".
+            if use_windows_override:
+                try:
+                    cdp = self._context.new_cdp_session(self.page)
+                    cdp.send(
+                        "Emulation.setUserAgentOverride",
+                        {
+                            "userAgent": win_ua,
+                            "acceptLanguage": "en-US,en;q=0.9",
+                            "platform": "Win32",
+                            "userAgentMetadata": {
+                                "brands": [
+                                    {"brand": "Not.A/Brand", "version": "99"},
+                                    {"brand": "Chromium", "version": "136"},
+                                    {"brand": "Google Chrome", "version": "136"},
+                                ],
+                                "fullVersionList": [
+                                    {"brand": "Not.A/Brand", "version": "99.0.0.0"},
+                                    {"brand": "Chromium", "version": "136.0.0.0"},
+                                    {"brand": "Google Chrome", "version": "136.0.0.0"},
+                                ],
+                                "fullVersion": "136.0.0.0",
+                                "platform": "Windows",
+                                "platformVersion": "10.0.0",
+                                "architecture": "x86",
+                                "model": "",
+                                "mobile": False,
+                                "bitness": "64",
+                                "wow64": False,
+                            },
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning("CDP userAgentMetadata override skipped: %s", exc)
             self.page.on("framenavigated", self._log_navigation)
             logger.info(
                 "Browser context opened: verificationId=%s viewport=%sx%s "

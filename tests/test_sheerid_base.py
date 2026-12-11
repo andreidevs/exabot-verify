@@ -560,6 +560,23 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
         self.addCleanup(resi.close)
         self.assertIn("-country-us-state-ny:secret@", resi.proxy)
 
+    def test_set_target_state_formats_decodo_state_and_skips_proxy_rebuild_when_browser_open(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id="abc",
+            proxy="http://user-test:pass@gate.decodo.com:7000",
+        )
+        self.addCleanup(verifier.close)
+        verifier.set_target_state("NH")
+        self.assertEqual(verifier.target_state, "nh")
+        self.assertEqual(verifier.timezone, "America/New_York")
+        self.assertIn("-state-us_new_hampshire:pass@", verifier.proxy)
+
+        # После запуска браузера повторный set_target_state не должен менять прокси у httpx.
+        proxy_before = verifier.proxy
+        verifier._browser = types.SimpleNamespace(viewport={"width": 1440, "height": 900})
+        verifier.set_target_state("CA")
+        self.assertEqual(verifier.proxy, proxy_before)
+
 
 if __name__ == "__main__":
     unittest.main()
