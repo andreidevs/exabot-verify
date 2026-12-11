@@ -107,6 +107,18 @@ class BaseSheerIDVerifier:
     MAX_UPLOAD_BYTES = 10_000_000
     SUPPORTED_UPLOAD_MIME_TYPES = ("image/png", "image/jpeg", "application/pdf")
     EXIT_IP_CHECK_TTL_SECONDS = 60.0
+    DEFAULT_PREFLIGHT_MAX_ATTEMPTS = 8
+    # Стоп-слова в названии ASN/провайдера: хостинги, облака, VPN и бизнес-диапазоны (например Verizon Business).
+    BLOCKED_ORG_KEYWORDS = (
+        "amazon", "aws", "google", "microsoft", "azure", "digitalocean",
+        "linode", "akamai", "ovh", "hetzner", "cloudflare", "vultr",
+        "oracle", "alibaba", "choopa", "cogent", "hurricane electric",
+        "leaseweb", "contabo", "datacamp", "m247", "psychz", "hosting",
+        "datacenter", "data center", "colocation", "colo", "cloud",
+        "vps", "vpn", "proxy", "dedicated",
+        "business", "commercial", "corporate", "wholesale", "transit",
+        "backbone",
+    )
 
     def __init__(
         self,
@@ -255,17 +267,14 @@ class BaseSheerIDVerifier:
             self.creation_mode = "created"
             url = f"{self.base_url}/verify/{self.program_id}/"
 
-        # Pre-flight IP check before opening Chromium, so a bad exit IP
-        # never reaches the offer URL.
+        # Предварительный отбор чистого домашнего US IP до запуска Chromium:
+        # отбрасывает хостинги, облака и бизнес-диапазоны (например Verizon Business)
+        # и запрашивает новую sticky-сессию прокси.
         try:
-            hosting_keywords = (
-                "amazon", "google", "microsoft", "digitalocean", "linode",
-                "ovh", "hetzner", "cloudflare", "azure", "aws", "hosting",
-                "datacenter", "data center",
-            )
+            max_attempts = self._preflight_max_attempts()
             last_pre_error = None
             pre_ok = False
-            for pre_attempt in range(3):
+            for pre_attempt in range(max_attempts):
                 if pre_attempt > 0 or not getattr(self, "session_id", None):
                     self.session_id = uuid.uuid4().hex
                 self._apply_session_proxy()
@@ -273,11 +282,8 @@ class BaseSheerIDVerifier:
                 if not isinstance(pre, dict):
                     last_pre_error = "no ipinfo response"
                     continue
-                _country = str(pre.get("country") or "")
-                _org = str(pre.get("org") or "").lower()
-                _hosting = any(k in _org for k in hosting_keywords)
-                if _country == "US" and not _hosting:
-                    # Prefer the school's timezone over the exit-IP timezone.
+                rejection = self._check_ipinfo_policy(pre)
+                if rejection is None:
                     school_tz = sheerid_browser.timezone_for_state(
                         getattr(self, "target_state", "") or ""
                     )
@@ -287,16 +293,26 @@ class BaseSheerIDVerifier:
                         self.timezone = sheerid_browser.timezone_for_region(
                             pre.get("timezone") or ""
                         )
+                    logger.info(
+                        "Pre-open IP selected (attempt %d/%d): country=%s region=%s org=%s",
+                        pre_attempt + 1,
+                        max_attempts,
+                        pre.get("country") or "",
+                        pre.get("region") or "",
+                        pre.get("org") or "",
+                    )
                     pre_ok = True
                     break
-                last_pre_error = f"country={_country} org={pre.get('org')}"
+                last_pre_error = rejection
                 logger.warning(
-                    "Pre-open IP check failed (%s); retrying with new session",
+                    "Pre-open IP rejected (attempt %d/%d: %s); requesting new proxy session",
+                    pre_attempt + 1,
+                    max_attempts,
                     last_pre_error,
                 )
             if not pre_ok and last_pre_error and last_pre_error != "no ipinfo response":
                 raise RuntimeError(
-                    f"preflight failed before browser: {last_pre_error}"
+                    f"preflight failed before browser after {max_attempts} attempts: {last_pre_error}"
                 )
         except RuntimeError:
             raise
@@ -553,21 +569,66 @@ class BaseSheerIDVerifier:
         self._http_client_proxy = self.proxy
         self._closed = False
 
-    def preflight(self) -> bool:
-        """Confirm the exit IP is US and not a hosting/cloud ASN.
+    def _preflight_max_attempts(self) -> int:
+        raw = (os.getenv("PROXY_PREFLIGHT_MAX_ATTEMPTS") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                return max(1, min(val, 20))
+            except ValueError:
+                pass
+        return self.DEFAULT_PREFLIGHT_MAX_ATTEMPTS
 
-        Retries up to 3 times with a new session_id. Raises on failure.
+    def _check_ipinfo_policy(self, ipinfo: dict) -> Optional[str]:
+        """Проверить выходной IP на страну US, отсутствие бизнес/хостинг ASN и опциональные фильтры."""
+        country = str(ipinfo.get("country") or "").strip().upper()
+        org = str(ipinfo.get("org") or "").strip()
+        region = str(ipinfo.get("region") or "").strip()
+        org_l = org.lower()
+
+        if country != "US":
+            return f"country={country} org={org}"
+
+        extra_blocked = [
+            item.strip().lower()
+            for item in (os.getenv("PROXY_BLOCKED_ORG_KEYWORDS") or "").split(",")
+            if item.strip()
+        ]
+        for kw in (*self.BLOCKED_ORG_KEYWORDS, *extra_blocked):
+            if kw in org_l:
+                return f"blocked_org={kw} country={country} org={org}"
+
+        allowed = [
+            item.strip().lower()
+            for item in (os.getenv("PROXY_ALLOWED_ORG_KEYWORDS") or "").split(",")
+            if item.strip()
+        ]
+        if allowed and not any(kw in org_l for kw in allowed):
+            return f"org_not_allowed country={country} org={org}"
+
+        strict_state = (os.getenv("PROXY_STRICT_STATE") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        target_state = (getattr(self, "target_state", "") or "").strip().lower()
+        if strict_state and target_state and region:
+            expected_slug = self.DECODO_US_STATE_NAMES.get(target_state, "")
+            expected_name = expected_slug.removeprefix("us_").replace("_", " ")
+            if expected_name and region.lower() != expected_name:
+                return f"region_mismatch={region} want={expected_name} org={org}"
+
+        return None
+
+    def preflight(self) -> bool:
+        """Confirm the exit IP is US and passes ASN/ISP filters.
+
+        Retries with a new session_id when the browser is not open yet.
         """
         import json as _json
 
-        hosting_keywords = (
-            "amazon", "google", "microsoft", "digitalocean", "linode",
-            "ovh", "hetzner", "cloudflare", "azure", "aws", "hosting",
-            "datacenter", "data center",
-        )
         last_error = None
         browser_open = getattr(self, "_browser", None) is not None
-        for attempt in range(3):
+        max_attempts = 3 if browser_open else self._preflight_max_attempts()
+        for attempt in range(max_attempts):
             # Меняем прокси-сессию на повторе только если Chromium ещё не запущен,
             # иначе httpx и браузер разойдутся по разным выходным IP.
             if attempt > 0 and not browser_open:
@@ -582,9 +643,8 @@ class BaseSheerIDVerifier:
             country = str(ipinfo.get("country") or "")
             org = str(ipinfo.get("org") or "")
             ip = str(ipinfo.get("ip") or "")
-            org_l = org.lower()
-            is_hosting = any(k in org_l for k in hosting_keywords)
-            if country == "US" and not is_hosting:
+            rejection = self._check_ipinfo_policy(ipinfo)
+            if rejection is None:
                 self.exit_ip = ip
                 self._last_exit_ip_check_ts = time.monotonic()
                 self.exit_country = country
@@ -642,12 +702,12 @@ class BaseSheerIDVerifier:
                     "session_id": self.session_id,
                 }
                 return True
-            last_error = f"country={country} org={org}"
+            last_error = rejection
             if browser_open:
                 logger.warning("preflight failed with open browser (%s); aborting", last_error)
                 break
             logger.warning("preflight failed (%s); retrying", last_error)
-        raise RuntimeError(f"preflight failed after 3 attempts: {last_error}")
+        raise RuntimeError(f"preflight failed after {max_attempts} attempts: {last_error}")
 
     def _fetch_ipinfo(self) -> Optional[dict]:
         import json as _j
@@ -663,7 +723,7 @@ class BaseSheerIDVerifier:
             ("ipwhois", "https://ipwho.is/"),
             (
                 "ipapi",
-                "http://ip-api.com/json/?fields=status,countryCode,org,isp,as,timezone,query",
+                "http://ip-api.com/json/?fields=status,countryCode,regionName,org,isp,as,timezone,query",
             ),
         )
 
@@ -676,6 +736,7 @@ class BaseSheerIDVerifier:
                 return {
                     "ip": str(data.get("ip") or ""),
                     "country": str(data.get("country") or ""),
+                    "region": str(data.get("region") or ""),
                     "org": str(data.get("org") or ""),
                     "timezone": str(data.get("timezone") or ""),
                 }
@@ -695,6 +756,7 @@ class BaseSheerIDVerifier:
                 return {
                     "ip": str(data.get("ip") or ""),
                     "country": str(data.get("country_code") or ""),
+                    "region": str(data.get("region") or ""),
                     "org": org_str,
                     "timezone": tz_str,
                 }
@@ -707,6 +769,7 @@ class BaseSheerIDVerifier:
                 return {
                     "ip": str(data.get("query") or ""),
                     "country": str(data.get("countryCode") or ""),
+                    "region": str(data.get("regionName") or ""),
                     "org": org_str,
                     "timezone": str(data.get("timezone") or ""),
                 }

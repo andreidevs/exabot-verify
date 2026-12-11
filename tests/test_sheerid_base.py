@@ -577,6 +577,81 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
         verifier.set_target_state("CA")
         self.assertEqual(verifier.proxy, proxy_before)
 
+    def test_preflight_rejects_business_asn_and_rotates_until_residential_ip(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id="abc",
+            proxy="http://user-test:pass@gate.decodo.com:7000",
+        )
+        self.addCleanup(verifier.close)
+        responses = [
+            {
+                "ip": "100.1.1.1",
+                "country": "US",
+                "region": "New Hampshire",
+                "org": "AS5650 Verizon Business",
+                "timezone": "America/New_York",
+            },
+            {
+                "ip": "100.1.1.2",
+                "country": "US",
+                "region": "New Hampshire",
+                "org": "AS7922 Comcast Cable Communications, LLC",
+                "timezone": "America/New_York",
+            },
+        ]
+        seen_sessions = []
+
+        def fake_ipinfo():
+            seen_sessions.append(verifier.session_id)
+            return responses.pop(0)
+
+        verifier._fetch_ipinfo = fake_ipinfo
+        self.assertTrue(verifier.preflight())
+        self.assertEqual(len(seen_sessions), 2)
+        self.assertNotEqual(seen_sessions[0], seen_sessions[1])
+        self.assertEqual(verifier.exit_ip, "100.1.1.2")
+        self.assertIn("Comcast", verifier.exit_org)
+
+    def test_check_ipinfo_policy_respects_allowlist_and_strict_state(self):
+        from unittest.mock import patch
+
+        verifier = BaseSheerIDVerifier(verification_id="abc")
+        self.addCleanup(verifier.close)
+        verifier.target_state = "az"
+
+        # Бизнес-ASN отклоняется по умолчанию.
+        self.assertIsNotNone(
+            verifier._check_ipinfo_policy(
+                {"country": "US", "region": "Arizona", "org": "AS5650 Verizon Business"}
+            )
+        )
+        # Домашний провайдер проходит.
+        self.assertIsNone(
+            verifier._check_ipinfo_policy(
+                {"country": "US", "region": "Arizona", "org": "AS22773 Cox Communications, LLC"}
+            )
+        )
+        # При PROXY_ALLOWED_ORG_KEYWORDS и PROXY_STRICT_STATE=1 проверяются оба фильтра.
+        with patch.dict(
+            "os.environ",
+            {"PROXY_ALLOWED_ORG_KEYWORDS": "comcast,cox", "PROXY_STRICT_STATE": "1"},
+        ):
+            self.assertIsNone(
+                verifier._check_ipinfo_policy(
+                    {"country": "US", "region": "Arizona", "org": "AS22773 Cox Communications, LLC"}
+                )
+            )
+            self.assertIsNotNone(
+                verifier._check_ipinfo_policy(
+                    {"country": "US", "region": "Texas", "org": "AS22773 Cox Communications, LLC"}
+                )
+            )
+            self.assertIsNotNone(
+                verifier._check_ipinfo_policy(
+                    {"country": "US", "region": "Arizona", "org": "AS15108 Allo Communications LLC"}
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
