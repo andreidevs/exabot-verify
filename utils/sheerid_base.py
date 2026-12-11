@@ -1890,9 +1890,31 @@ class BaseSheerIDVerifier:
         self._require_step_success(f"Step '{collect_step}'", payload, status)
         self._email_submitted_now = True
         if payload.get("currentStep") == "emailLoop":
-            # The mail went to the address just submitted, so it can be read
-            # from the inbox and submitted. Without an inbox the old cancel is
-            # tried, while SheerID still has the loop open.
+            # The mail went to the address just submitted. If that address is a
+            # school domain (no inbox yet) and temporary mail is enabled, open
+            # an inbox and ask SheerID to send the confirmation there instead.
+            if self.inbox is None and temp_email.is_enabled():
+                first = ""
+                last = ""
+                if isinstance(body, dict):
+                    first = (body.get("firstName") or "").strip()
+                    last = (body.get("lastName") or "").strip()
+                inbox_address = self.prepare_email_inbox(first, last)
+                if inbox_address:
+                    moved = self._override_email_loop_address(inbox_address)
+                    if moved is not None:
+                        self.email_loop_address = inbox_address
+                        if moved.get("currentStep") != "emailLoop":
+                            return moved, status
+                        # Still at emailLoop: the message should arrive in the
+                        # temporary inbox; finish it from there.
+                        payload = self._complete_email_loop()
+                        return payload, status
+                    logger.warning(
+                        "SheerID refused to move the email loop to the temporary "
+                        "inbox; falling back to cancel"
+                    )
+            # Existing path: read from the (already prepared) inbox or cancel.
             payload = self._complete_email_loop()
         return payload, status
 

@@ -6,6 +6,7 @@ from typing import Dict, Optional
 from utils.captcha_solver import CaptchaSolver, get_solver
 from utils.platforms import get_program_id
 from utils.sheerid_base import BaseSheerIDVerifier
+from utils import temp_email
 
 from . import config
 from .name_generator import NameGenerator, generate_birth_date
@@ -86,19 +87,20 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             school = config.SCHOOLS[school_id]
 
             if not email:
-                # Use school domain so email matches the organization.
-                # If SheerID still asks for a code, a temporary inbox is opened
-                # then and the loop is moved to it (see submit_collect_step).
-                mode = (os.getenv("SHEERID_EMAIL_MODE") or "inbox").strip().lower()
-                if mode == "school":
-                    email = generate_school_email(first_name, last_name, school["domain"])
+                # Always prefer a university-domain address that matches the
+                # selected organization (commit 25cf8a7). A temporary inbox is
+                # opened later only if SheerID advances to emailLoop and
+                # TEMP_EMAIL_ENABLED=1; the loop is then moved to the disposable
+                # address the bot can read. This avoids submitting a known
+                # disposable domain (e.g. @guerrillamailblock.com) up front,
+                # which SheerID frequently rejects with fraudRulesReject.
+                mode = (os.getenv("SHEERID_EMAIL_MODE") or "school").strip().lower()
+                if mode == "inbox" and temp_email.is_enabled():
+                    email = self.prepare_email_inbox(first_name, last_name)
+                if not email:
+                    domain = school.get("domain") or "illinois.edu"
+                    email = generate_school_email(first_name, last_name, domain)
                     logger.info("Using a school-domain email: %s", email)
-                else:
-                    # A real inbox lets the bot read SheerID's email-loop
-                    # message; the generated school address has no mailbox.
-                    email = self.prepare_email_inbox(
-                        first_name, last_name
-                    ) or generate_school_email(first_name, last_name, school["domain"])
             if not birth_date:
                 birth_date = generate_birth_date()
 
