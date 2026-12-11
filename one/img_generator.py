@@ -1,8 +1,7 @@
-"""PNG Student ID Generator - Penn State LionPATH"""
+"""PNG Student ID / Class Schedule Generator - Penn State LionPATH with variation."""
 import random
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
-import base64
 
 from utils.playwright_sync import run_blocking
 
@@ -20,13 +19,69 @@ def generate_psu_email(first_name, last_name):
     return email
 
 
+def _random_term():
+    """Return a current or recent term label and date range."""
+    now = datetime.now()
+    # Prefer current or recent academic terms
+    terms = [
+        ("Fall 2025", "Aug 25 - Dec 12, 2025"),
+        ("Spring 2026", "Jan 12 - May 8, 2026"),
+        ("Summer 2025", "May 19 - Aug 8, 2025"),
+        ("Fall 2024", "Aug 26 - Dec 13, 2024"),
+    ]
+    # Bias toward more recent
+    return random.choices(terms, weights=[40, 35, 15, 10], k=1)[0]
+
+
+def _random_courses():
+    """Generate a realistic set of courses."""
+    pool = [
+        ("CMPSC 465", "Data Structures and Algorithms", 3),
+        ("MATH 230", "Calculus and Vector Analysis", 4),
+        ("CMPSC 473", "Operating Systems Design", 3),
+        ("ENGL 202C", "Technical Writing", 3),
+        ("STAT 318", "Elementary Probability", 3),
+        ("CMPSC 461", "Programming Language Concepts", 3),
+        ("MATH 220", "Matrices", 2),
+        ("CMPSC 360", "Discrete Mathematics for CS", 3),
+        ("IST 210", "Organization of Data", 3),
+        ("ECON 102", "Introductory Microeconomic Analysis", 3),
+        ("PHYS 211", "General Physics: Mechanics", 4),
+        ("CHEM 110", "Chemical Principles I", 3),
+        ("CMPSC 442", "Artificial Intelligence", 3),
+        ("MATH 251", "Ordinary and Partial Differential Equations", 4),
+        ("CMPSC 311", "Introduction to Systems Programming", 3),
+    ]
+    selected = random.sample(pool, k=random.randint(4, 6))
+    rooms = ["Willard", "Thomas", "Westgate", "Boucke", "Osmond", "Henderson", "Sackett", "Walker", "Forum"]
+    days_opts = ["MoWeFr", "TuTh", "MoWe", "TuTh", "Mo", "WeFr"]
+    times = ["8:00AM", "9:05AM", "10:10AM", "11:15AM", "1:25PM", "2:30PM", "3:35PM"]
+
+    rows = []
+    for code, title, units in selected:
+        class_nbr = random.randint(10000, 25000)
+        days = random.choice(days_opts)
+        start = random.choice(times)
+        # Simple end time approximation
+        room = f"{random.choice(rooms)} {random.randint(100, 400)}"
+        rows.append({
+            "nbr": class_nbr,
+            "code": code,
+            "title": title,
+            "days": days,
+            "time": f"{start} - {start.split(':')[0]}:{int(start.split(':')[1][:2])+50:02d}{start[-2:]}",
+            "room": room,
+            "units": f"{units:.2f}",
+        })
+    return rows
+
+
 def generate_html(first_name, last_name, school_id='2565'):
-    """Generate Penn State LionPATH HTML."""
+    """Generate Penn State LionPATH HTML with randomized content."""
     psu_id = generate_psu_id()
     name = f"{first_name} {last_name}"
-    date = datetime.now().strftime('%m/%d/%Y, %I:%M:%S %p')
-
-    # Pick a random major
+    term_name, term_dates = _random_term()
+    courses = _random_courses()
     majors = [
         'Computer Science (BS)',
         'Software Engineering (BS)',
@@ -35,9 +90,33 @@ def generate_html(first_name, last_name, school_id='2565'):
         'Electrical Engineering (BS)',
         'Mechanical Engineering (BS)',
         'Business Administration (BS)',
-        'Psychology (BA)'
+        'Psychology (BA)',
+        'Biology (BS)',
+        'Economics (BA)',
     ]
     major = random.choice(majors)
+
+    # Slight color variation
+    blue_variants = ["#1E407C", "#1C3A70", "#203F7E", "#1A3D78"]
+    psu_blue = random.choice(blue_variants)
+
+    # Random retrieval timestamp within last few days
+    days_ago = random.randint(0, 14)
+    hours_ago = random.randint(0, 23)
+    retrieved = datetime.now() - timedelta(days=days_ago, hours=hours_ago)
+    date_str = retrieved.strftime('%m/%d/%Y, %I:%M:%S %p')
+
+    course_rows = ""
+    for c in courses:
+        course_rows += f"""
+                <tr>
+                    <td>{c['nbr']}</td>
+                    <td class="course-code">{c['code']}</td>
+                    <td class="course-title">{c['title']}</td>
+                    <td>{c['days']} {c['time']}</td>
+                    <td>{c['room']}</td>
+                    <td>{c['units']}</td>
+                </tr>"""
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -47,7 +126,7 @@ def generate_html(first_name, last_name, school_id='2565'):
     <title>LionPATH - Student Home</title>
     <style>
         :root {{
-            --psu-blue: #1E407C; /* Penn State Nittany Navy */
+            --psu-blue: {psu_blue};
             --psu-light-blue: #96BEE6;
             --bg-gray: #f4f4f4;
             --text-color: #333;
@@ -55,7 +134,7 @@ def generate_html(first_name, last_name, school_id='2565'):
 
         body {{
             font-family: "Roboto", "Helvetica Neue", Helvetica, Arial, sans-serif;
-            background-color: #e0e0e0; /* Browser background */
+            background-color: #e0e0e0;
             margin: 0;
             padding: 20px;
             color: var(--text-color);
@@ -63,7 +142,6 @@ def generate_html(first_name, last_name, school_id='2565'):
             justify-content: center;
         }}
 
-        /* Simulated browser window */
         .viewport {{
             width: 100%;
             max-width: 1100px;
@@ -74,7 +152,6 @@ def generate_html(first_name, last_name, school_id='2565'):
             flex-direction: column;
         }}
 
-        /* Top navigation bar */
         .header {{
             background-color: var(--psu-blue);
             color: white;
@@ -91,7 +168,6 @@ def generate_html(first_name, last_name, school_id='2565'):
             gap: 15px;
         }}
 
-        /* PSU Logo */
         .psu-logo {{
             font-family: "Georgia", serif;
             font-size: 20px;
@@ -125,7 +201,6 @@ def generate_html(first_name, last_name, school_id='2565'):
         .nav-item {{ cursor: pointer; }}
         .nav-item.active {{ color: var(--psu-blue); font-weight: bold; border-bottom: 2px solid var(--psu-blue); padding-bottom: 8px; }}
 
-        /* Main content */
         .content {{
             padding: 30px;
             flex: 1;
@@ -156,7 +231,6 @@ def generate_html(first_name, last_name, school_id='2565'):
             font-weight: bold;
         }}
 
-        /* Student info card */
         .student-card {{
             background: #fcfcfc;
             border: 1px solid #e0e0e0;
@@ -174,7 +248,6 @@ def generate_html(first_name, last_name, school_id='2565'):
             padding: 4px 8px; border-radius: 4px; font-weight: bold; border: 1px solid #b2f5ea;
         }}
 
-        /* Class schedule table */
         .schedule-table {{
             width: 100%;
             border-collapse: collapse;
@@ -197,7 +270,6 @@ def generate_html(first_name, last_name, school_id='2565'):
         .course-code {{ font-weight: bold; color: var(--psu-blue); }}
         .course-title {{ font-weight: 500; }}
 
-        /* Print styles */
         @media print {{
             body {{ background: white; padding: 0; }}
             .viewport {{ box-shadow: none; max-width: 100%; min-height: auto; }}
@@ -233,7 +305,7 @@ def generate_html(first_name, last_name, school_id='2565'):
         <div class="page-header">
             <h1 class="page-title">My Class Schedule</h1>
             <div class="term-selector">
-                Term: <strong>Fall 2025</strong> (Aug 25 - Dec 12)
+                Term: <strong>{term_name}</strong> ({term_dates})
             </div>
         </div>
 
@@ -252,12 +324,12 @@ def generate_html(first_name, last_name, school_id='2565'):
             </div>
             <div>
                 <div class="info-label">Enrollment Status</div>
-                <div class="status-badge">✅ Enrolled</div>
+                <div class="status-badge">Enrolled</div>
             </div>
         </div>
 
         <div style="margin-bottom: 10px; font-size: 12px; color: #666; text-align: right;">
-            Data retrieved: <span>{date}</span>
+            Data retrieved: <span>{date_str}</span>
         </div>
 
         <table class="schedule-table">
@@ -272,46 +344,7 @@ def generate_html(first_name, last_name, school_id='2565'):
                 </tr>
             </thead>
             <tbody>
-                <tr>
-                    <td>14920</td>
-                    <td class="course-code">CMPSC 465</td>
-                    <td class="course-title">Data Structures and Algorithms</td>
-                    <td>MoWeFr 10:10AM - 11:00AM</td>
-                    <td>Willard 062</td>
-                    <td>3.00</td>
-                </tr>
-                <tr>
-                    <td>18233</td>
-                    <td class="course-code">MATH 230</td>
-                    <td class="course-title">Calculus and Vector Analysis</td>
-                    <td>TuTh 1:35PM - 2:50PM</td>
-                    <td>Thomas 102</td>
-                    <td>4.00</td>
-                </tr>
-                <tr>
-                    <td>20491</td>
-                    <td class="course-code">CMPSC 473</td>
-                    <td class="course-title">Operating Systems Design</td>
-                    <td>MoWe 2:30PM - 3:45PM</td>
-                    <td>Westgate E201</td>
-                    <td>3.00</td>
-                </tr>
-                <tr>
-                    <td>11029</td>
-                    <td class="course-code">ENGL 202C</td>
-                    <td class="course-title">Technical Writing</td>
-                    <td>Fr 1:25PM - 2:15PM</td>
-                    <td>Boucke 304</td>
-                    <td>3.00</td>
-                </tr>
-                <tr>
-                    <td>15502</td>
-                    <td class="course-code">STAT 318</td>
-                    <td class="course-title">Elementary Probability</td>
-                    <td>TuTh 9:05AM - 10:20AM</td>
-                    <td>Osmond 112</td>
-                    <td>3.00</td>
-                </tr>
+                {course_rows}
             </tbody>
         </table>
 
@@ -341,16 +374,17 @@ def generate_image(first_name, last_name, school_id='2565'):
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             try:
-                page = browser.new_page(viewport={'width': 1200, 'height': 900})
+                # Slight viewport variation
+                vw = random.randint(1150, 1250)
+                vh = random.randint(850, 950)
+                page = browser.new_page(viewport={'width': vw, 'height': vh})
                 page.set_content(html_content, wait_until='load')
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(random.randint(300, 800))
                 return page.screenshot(type='png', full_page=True)
             finally:
                 browser.close()
 
     try:
-        # The bot runs inside an asyncio loop; the sync API needs its own
-        # thread there. Without a loop, it runs in place.
         return run_blocking(render)
     except Exception as e:
         raise Exception(f"Failed to generate image: {str(e)}")
@@ -378,8 +412,8 @@ if __name__ == '__main__':
         with open('test_psu_card.png', 'wb') as f:
             f.write(img_data)
 
-        print(f"✓ Image generated successfully! Size: {len(img_data)} bytes")
-        print("✓ Saved as test_psu_card.png")
+        print(f"\u2713 Image generated successfully! Size: {len(img_data)} bytes")
+        print("\u2713 Saved as test_psu_card.png")
 
     except Exception as e:
-        print(f"✗ Error: {e}")
+        print(f"\u2717 Error: {e}")
