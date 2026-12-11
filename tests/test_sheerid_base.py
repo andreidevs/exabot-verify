@@ -727,6 +727,47 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
         self.assertEqual(data["currentStep"], "emailLoop")
         self.assertEqual(len(post_calls), 1)
 
+    def test_proxy_session_matches_decodo_url_and_locks_state(self):
+        from unittest import mock
+        from utils import proxy_session
+
+        base = "http://user-demo:secret@gate.decodo.com:7000"
+        with mock.patch.dict("os.environ", {"SHEERID_PROXY": base}):
+            rec_ca = proxy_session.create_session(9001, "CA")
+            self.assertIn("-state-us_california", rec_ca["proxy"])
+            self.assertNotIn("-state-ca", rec_ca["proxy"])
+
+            verifier = BaseSheerIDVerifier(
+                verification_id="abc",
+                program_id="prog",
+                proxy=base,
+            )
+            self.addCleanup(verifier.close)
+            verifier.set_target_state("NY")
+            proxy_session.apply_to_verifier(verifier, 9001)
+            self.assertEqual(verifier.proxy, rec_ca["proxy"])
+            self.assertTrue(verifier.lock_session)
+            # После привязки сессии выбор вуза в другом штате не должен менять прокси.
+            verifier.set_target_state("TX")
+            self.assertEqual(verifier.target_state, "ca")
+            self.assertEqual(verifier.proxy, rec_ca["proxy"])
+
+            # Сессия без штата должна сбросить штат случайного вуза из __init__.
+            rec_any = proxy_session.create_session(9002, "")
+            self.assertNotIn("-state-", rec_any["proxy"])
+            verifier2 = BaseSheerIDVerifier(
+                verification_id="abc",
+                program_id="prog",
+                proxy=base,
+            )
+            self.addCleanup(verifier2.close)
+            verifier2.set_target_state("AZ")
+            proxy_session.apply_to_verifier(verifier2, 9002)
+            self.assertEqual(verifier2.proxy, rec_any["proxy"])
+            self.assertEqual(verifier2.target_state, "")
+            proxy_session.clear_session(9001)
+            proxy_session.clear_session(9002)
+
 
 if __name__ == "__main__":
     unittest.main()

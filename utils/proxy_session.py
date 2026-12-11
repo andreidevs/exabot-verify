@@ -4,10 +4,16 @@
 URL. Later `/verify` reuses that same session id so both sides exit from the
 same IP.
 """
+import logging
 import os
+import re
 import time
 import uuid
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 # user_id -> session dict
 _SESSIONS: Dict[int, Dict] = {}
@@ -25,6 +31,16 @@ def _base_proxy() -> str:
         return (getattr(_config, "SHEERID_PROXY", "") or "").strip()
     except Exception:
         return ""
+
+
+def _decodo_state_name(state: str) -> str:
+    """Преобразовать 2-буквенный код штата США в формат Decodo (us_<state_name>)."""
+    code = (state or "").strip().lower()[:2]
+    if not code:
+        return ""
+    from utils.sheerid_base import BaseSheerIDVerifier
+
+    return BaseSheerIDVerifier.DECODO_US_STATE_NAMES.get(code, "")
 
 
 def build_proxy(session_id: str, state: str = "") -> str:
@@ -63,15 +79,17 @@ def _bright_data(base: str, session_id: str, state: str) -> str:
         if idx != -1:
             username = username[:idx]
     username = f"{username}-session-{session_id}-country-us"
-    if state:
+    zone = ""
+    if "-zone-" in username:
+        zone = username.split("-zone-", 1)[1].split("-", 1)[0].lower()
+    isp_like = any(k in zone for k in ("isp", "dc", "datacenter", "static"))
+    if state and not isp_like:
         username = f"{username}-state-{state}"
     auth = f"{username}:{password}" if password else username
     return f"{scheme}://{auth}@{host}"
 
 
 def _decodo(base: str, session_id: str, state: str) -> str:
-    import re
-
     scheme, username, password, host = _split(base)
     token = session_id[:16]
     if not username.startswith("user-"):
@@ -84,8 +102,15 @@ def _decodo(base: str, session_id: str, state: str) -> str:
         username = f"{username}-session-{token}"
     if "-sessionduration-" not in username:
         username = f"{username}-sessionduration-10"
-    if state and "-state-" not in username:
-        username = f"{username}-state-{state}"
+    decodo_state = _decodo_state_name(state)
+    if decodo_state:
+        if "-state-" in username:
+            username = re.sub(r"-state-[A-Za-z0-9_]+", f"-state-{decodo_state}", username)
+        else:
+            username = f"{username}-state-{decodo_state}"
+    elif "-state-" in username:
+        # Убираем штат из базового URL, если пользователь запросил сессию без штата.
+        username = re.sub(r"-state-[A-Za-z0-9_]+", "", username)
     auth = f"{username}:{password}" if password else username
     return f"{scheme}://{auth}@{host}"
 
@@ -105,6 +130,71 @@ def create_session(user_id: int, state: str = "") -> Dict:
     return record
 
 
+def create_clean_session(
+    user_id: int, state: str = "", max_attempts: int = 5
+) -> Tuple[Dict, Optional[Dict], str]:
+    """Создать sticky-сессию, предварительно подобрав чистый домашний US IP (без бизнес/хостинг ASN)."""
+    from utils.sheerid_base import BaseSheerIDVerifier
+
+    state = (state or "").strip().lower()[:2]
+    if not _base_proxy():
+        return create_session(user_id, state), None, "Proxy is not configured"
+
+    # Временный экземпляр нужен только для единой политики проверки org/country.
+    checker = BaseSheerIDVerifier(verification_id="0" * 24)
+    checker.target_state = state
+    last_record: Optional[Dict] = None
+    last_info: Optional[Dict] = None
+    last_note = ""
+
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        session_id = uuid.uuid4().hex
+        proxy = build_proxy(session_id, state)
+        record = {
+            "session_id": session_id,
+            "state": state,
+            "proxy": proxy,
+            "created_at": time.time(),
+        }
+        last_record = record
+        try:
+            with httpx.Client(proxy=proxy, timeout=15.0) as client:
+                resp = client.get("https://ipinfo.io/json")
+                resp.raise_for_status()
+                info = resp.json()
+        except Exception as exc:
+            last_note = f"IP check failed: {exc}"
+            logger.warning(
+                "createsession IP check failed (attempt %d/%d): %s",
+                attempt + 1,
+                attempts,
+                exc,
+            )
+            continue
+
+        if not isinstance(info, dict):
+            last_note = "IP check returned invalid JSON"
+            continue
+
+        last_info = info
+        rejection = checker._check_ipinfo_policy(info)
+        if rejection is None:
+            _SESSIONS[int(user_id)] = record
+            return record, info, ""
+        last_note = f"IP rejected ({rejection})"
+        logger.info(
+            "createsession IP rejected (attempt %d/%d: %s); rotating session",
+            attempt + 1,
+            attempts,
+            rejection,
+        )
+
+    assert last_record is not None
+    _SESSIONS[int(user_id)] = last_record
+    return last_record, last_info, last_note
+
+
 def get_session(user_id: int) -> Optional[Dict]:
     record = _SESSIONS.get(int(user_id))
     if not record:
@@ -113,6 +203,33 @@ def get_session(user_id: int) -> Optional[Dict]:
         _SESSIONS.pop(int(user_id), None)
         return None
     return record
+
+
+def apply_to_verifier(verifier, user_id: int) -> Optional[Dict]:
+    """Привязать активную sticky-сессию пользователя к verifier до запуска браузера."""
+    sticky = get_session(user_id)
+    if not sticky:
+        return None
+    # Снимаем блокировку на время установки штата сессии, чтобы set_target_state применился.
+    verifier.lock_session = False
+    verifier.session_id = sticky["session_id"]
+    state = (sticky.get("state") or "").strip().lower()[:2]
+    if state:
+        verifier.set_target_state(state)
+    else:
+        # Сбрасываем штат случайного вуза из __init__, чтобы прокси совпал с /createsession.
+        verifier.target_state = ""
+        verifier.timezone = None
+        if hasattr(verifier, "_apply_session_proxy"):
+            verifier._apply_session_proxy()
+    verifier.lock_session = True
+    logger.info(
+        "Using sticky proxy session %s (state=%s) for user %s",
+        sticky["session_id"][:8],
+        state or "any",
+        user_id,
+    )
+    return sticky
 
 
 def clear_session(user_id: int) -> None:

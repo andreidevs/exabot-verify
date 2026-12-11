@@ -612,6 +612,13 @@ async def _run(
         owns_verifier = verifier is None
         if owns_verifier:
             verifier = verifier_class(verification_id)
+        # Подхватываем закреплённую sticky-сессию прокси из /createsession и в ручном режиме.
+        try:
+            from utils import proxy_session
+
+            proxy_session.apply_to_verifier(verifier, user_id)
+        except Exception as exc:
+            logger.warning("Sticky session lookup failed: %s", exc)
         running["verifier"] = verifier
         try:
             # Browser first, then every SheerID request, on one identity.

@@ -375,21 +375,11 @@ async def _handle_standard_verification(
     # pre-checks and for the whole verification, all on the same worker thread
     # outside the asyncio event loop (required by Playwright Sync API).
     verifier = verifier_class(verification_id)
-    # Reuse the sticky proxy session from /createsession, if the user has one.
+    # Подхватываем закреплённую sticky-сессию прокси из /createsession, если она активна.
     try:
         from utils import proxy_session
 
-        sticky = proxy_session.get_session(update.effective_user.id)
-        if sticky:
-            verifier.session_id = sticky["session_id"]
-            verifier.lock_session = True
-            if sticky.get("state"):
-                verifier.set_target_state(sticky["state"])
-            logger.info(
-                "Using sticky proxy session %s for user %s",
-                sticky["session_id"][:8],
-                update.effective_user.id,
-            )
+        proxy_session.apply_to_verifier(verifier, update.effective_user.id)
     except Exception as exc:
         logger.warning("Sticky session lookup failed: %s", exc)
     charged = False
@@ -1007,9 +997,11 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
     if context.args:
         state = context.args[0].strip().lower()[:2]
     from utils import proxy_session
-    import httpx
 
-    record = proxy_session.create_session(user_id, state)
+    # Подбираем чистый US IP в фоновом потоке, чтобы не блокировать цикл событий бота.
+    record, data, note = await asyncio.to_thread(
+        proxy_session.create_clean_session, user_id, state
+    )
     proxy = record.get("proxy") or ""
     if not proxy:
         await update.message.reply_text(
@@ -1017,17 +1009,16 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
     parts = proxy_session.proxy_parts(proxy)
-    ip_line = "IP check failed"
-    try:
-        with httpx.Client(proxy=proxy, timeout=20.0) as client:
-            data = client.get("https://ipinfo.io/json").json()
+    if isinstance(data, dict):
         ip_line = (
             "IP: " + str(data.get("ip") or "?") + "\n"
             "Org: " + str(data.get("org") or "?") + "\n"
             "Region: " + str(data.get("region") or "?") + " / " + str(data.get("country") or "?")
         )
-    except Exception as exc:
-        ip_line = "IP check failed: " + str(exc)
+        if note:
+            ip_line += "\nWarning: " + note
+    else:
+        ip_line = note or "IP check failed"
     lines = [
         "Sticky proxy session created (10 min).",
         "Use this proxy in your browser, open the SheerID link, then run /verify.",

@@ -272,11 +272,11 @@ class BaseSheerIDVerifier:
         # отбрасывает хостинги, облака и бизнес-диапазоны (например Verizon Business)
         # и запрашивает новую sticky-сессию прокси.
         try:
-            max_attempts = self._preflight_max_attempts()
+            locked = bool(getattr(self, "lock_session", False))
+            max_attempts = 1 if locked else self._preflight_max_attempts()
             last_pre_error = None
             pre_ok = False
             for pre_attempt in range(max_attempts):
-                locked = bool(getattr(self, "lock_session", False))
                 if not locked and (pre_attempt > 0 or not getattr(self, "session_id", None)):
                     self.session_id = uuid.uuid4().hex
                 self._apply_session_proxy()
@@ -307,10 +307,11 @@ class BaseSheerIDVerifier:
                     break
                 last_pre_error = rejection
                 logger.warning(
-                    "Pre-open IP rejected (attempt %d/%d: %s); requesting new proxy session",
+                    "Pre-open IP rejected (attempt %d/%d: %s)%s",
                     pre_attempt + 1,
                     max_attempts,
                     last_pre_error,
+                    " (locked session)" if locked else "; requesting new proxy session",
                 )
             if not pre_ok and last_pre_error and last_pre_error != "no ipinfo response":
                 raise RuntimeError(
@@ -440,6 +441,10 @@ class BaseSheerIDVerifier:
         """Задать штат США для таргетинга прокси и часового пояса браузера."""
         from . import sheerid_browser
 
+        # При закреплённой пользовательской сессии (/createsession) не перебиваем штат и таймзону.
+        if getattr(self, "lock_session", False):
+            return
+
         new_state = (state or "").strip().lower()[:2]
         prev_state = getattr(self, "target_state", "")
         self.target_state = new_state
@@ -548,6 +553,8 @@ class BaseSheerIDVerifier:
                         )
                     else:
                         username = f"{username}-state-{decodo_state}"
+                elif "-state-" in username:
+                    username = _re.sub(r"-state-[A-Za-z0-9_]+", "", username)
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
         self.proxy = base
@@ -2457,7 +2464,8 @@ class BaseSheerIDVerifier:
                 old_browser.close()
             except Exception:
                 pass
-        self.session_id = uuid.uuid4().hex
+        if not getattr(self, "lock_session", False):
+            self.session_id = uuid.uuid4().hex
         self.exit_ip = None
         self._last_exit_ip_check_ts = 0.0
         self._apply_session_proxy()
