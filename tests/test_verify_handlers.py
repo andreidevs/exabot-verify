@@ -217,6 +217,53 @@ class StandardVerificationTests(unittest.TestCase):
         self.assertEqual(db.deduct_calls, 0)
         self.assertTrue(any("Usage:" in t for t in update.message.replies))
 
+    def test_browser_lifecycle_runs_in_single_worker_thread(self):
+        import threading
+
+        main_tid = threading.get_ident()
+        tids = {}
+
+        class ThreadTrackingVerifier(FakeVerifier):
+            def open_browser(self, headless=False):
+                tids["open_browser"] = threading.get_ident()
+                return True
+
+            def check_problem(self, allow_email_loop=False):
+                tids["check_problem"] = threading.get_ident()
+                return None
+
+            def check_step(self):
+                tids["check_step"] = threading.get_ident()
+                return ""
+
+            def verify(self, captcha_token=None):
+                tids["verify"] = threading.get_ident()
+                return dict(type(self).result)
+
+            def close(self):
+                tids["close"] = threading.get_ident()
+                super().close()
+
+        update = FakeUpdate()
+        db = FakeDB()
+        self._run(ThreadTrackingVerifier, db, update, FakeContext([URL]))
+
+        self.assertEqual(len(set(tids.values())), 1)
+        self.assertNotEqual(tids["open_browser"], main_tid)
+
+    def test_precheck_exception_does_not_refund_unspent_credits(self):
+        class PrecheckBoomVerifier(FakeVerifier):
+            def check_problem(self, allow_email_loop=False):
+                raise RuntimeError("network timeout")
+
+        update = FakeUpdate()
+        db = FakeDB(balance=10)
+        self._run(PrecheckBoomVerifier, db, update, FakeContext([URL]))
+
+        self.assertEqual(db.deduct_calls, 0)
+        self.assertEqual(db.refund_calls, 0)
+        self.assertEqual(db.balance, 10)
+
 
 class Verify6Tests(unittest.TestCase):
     def test_verify6_success_flow(self):

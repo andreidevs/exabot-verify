@@ -351,52 +351,86 @@ async def _handle_standard_verification(
         await update.message.reply_text("Invalid SheerID URL. Please check and try again.")
         return
 
-    # One verifier (one HTTP client, one profile) is used for the pre-checks
-    # and for the whole verification, so the identity never changes between them.
+    # One verifier (one browser, one HTTP client, one profile) is used for the
+    # pre-checks and for the whole verification, all on the same worker thread
+    # outside the asyncio event loop (required by Playwright Sync API).
     verifier = verifier_class(verification_id)
-    try:
-        # Open the real browser first, so the HTTP requests below carry the
-        # browser's User-Agent and cookies instead of an empty one.
+    charged = False
+    early_reply: Optional[str] = None
+    processing_msg = None
+
+    def _run_all():
+        nonlocal charged, early_reply
         try:
-            verifier.open_browser(headless=False)
-        except Exception as e:
-            verifier.close()
-            await update.message.reply_text(f"Browser unavailable: {e}")
-            return
-        problem = verifier.check_problem()
-        if problem:
-            verifier.close()
-            await update.message.reply_text(problem)
-            return
-        checked_step = verifier.check_step()
-        verifier._expected_step = checked_step
+            # Open the real browser first, so the HTTP requests below carry the
+            # browser's User-Agent and cookies instead of an empty one.
+            try:
+                verifier.open_browser(headless=False)
+            except Exception as exc:
+                early_reply = f"Browser unavailable: {exc}"
+                return None
 
-        if not db.deduct_balance(user_id, VERIFY_COST):
-            verifier.close()
-            await update.message.reply_text("Failed to deduct credits. Please try again later.")
-            return
+            problem = verifier.check_problem()
+            if problem:
+                early_reply = problem
+                return None
 
-        processing_msg = await update.message.reply_text(
-            f"Starting {service_name} verification...\n"
-            f"Verification ID: {verification_id}\n"
-            f"Deducted {VERIFY_COST} credit(s)\n\n"
-            f"{_queue_notice(captcha_token)}"
-        )
+            checked_step = verifier.check_step()
+            verifier._expected_step = checked_step
 
+            if not db.deduct_balance(user_id, VERIFY_COST):
+                early_reply = "Failed to deduct credits. Please try again later."
+                return None
+            charged = True
+
+            return verifier.verify(captcha_token=captcha_token)
+        finally:
+            try:
+                verifier.close()
+            except Exception:
+                pass
+
+    async def _ensure_processing_msg():
+        nonlocal processing_msg
+        if processing_msg is None:
+            processing_msg = await update.message.reply_text(
+                f"Starting {service_name} verification...\n"
+                f"Verification ID: {verification_id}\n"
+                f"Deducted {VERIFY_COST} credit(s)\n\n"
+                f"{_queue_notice(captcha_token)}"
+            )
+        return processing_msg
+
+    async def _edit_progress(stage: str):
+        msg = await _ensure_processing_msg()
+        editor = _status_editor(msg, service_name, verification_id or "unknown")
+        await editor(stage)
+
+    try:
         semaphore = get_verification_semaphore(verification_type)
 
         if semaphore.locked():
-            await _safe_edit_text(
-                processing_msg,
+            processing_msg = await update.message.reply_text(
                 f"⏳ {service_name}: all slots are busy right now.\n"
                 f"Verification ID: {verification_id}\n"
-                f"You are in the queue; this message changes when your run starts.",
+                f"You are in the queue; this message changes when your run starts."
             )
 
         async with semaphore:
-            result = await _verify_with_progress(
-                verifier, captcha_token, processing_msg, service_name, verification_id
+            result = await run_with_progress(
+                _run_all,
+                _edit_progress,
+                keep_typing=lambda: _keep_typing(processing_msg or update.message),
             )
+
+        if early_reply is not None:
+            if processing_msg is not None:
+                await _safe_edit_text(processing_msg, early_reply)
+            else:
+                await update.message.reply_text(early_reply)
+            return
+
+        await _ensure_processing_msg()
 
         db.add_verification(
             user_id,
@@ -410,7 +444,8 @@ async def _handle_standard_verification(
         if result["success"]:
             await _safe_edit_text(processing_msg, _submission_message(result, service_name))
         else:
-            db.add_balance(user_id, VERIFY_COST)
+            if charged:
+                db.add_balance(user_id, VERIFY_COST)
             error_msg = result.get("message", "Unknown error")
             if _captcha_problem(result):
                 await _safe_edit_text(
@@ -432,27 +467,21 @@ async def _handle_standard_verification(
                 )
     except Exception as e:
         logger.error("%s verification error: %s", service_name, e)
-        db.add_balance(user_id, VERIFY_COST)
-        if 'processing_msg' in locals() and processing_msg is not None:
-            await _safe_edit_text(
-                processing_msg,
-                f"❌ {service_name}: verification stopped before it finished\n"
-                f"Verification ID: {verification_id}\n"
-                f"Reason: {_short_reason(e)}\n\n"
-                f"Refunded {VERIFY_COST} credit(s); this does not refund any solver fee.",
+        refund_note = ""
+        if charged:
+            db.add_balance(user_id, VERIFY_COST)
+            refund_note = (
+                f"\n\nRefunded {VERIFY_COST} credit(s); this does not refund any solver fee."
             )
+        error_text = (
+            f"❌ {service_name}: verification stopped before it finished\n"
+            f"Verification ID: {verification_id}\n"
+            f"Reason: {_short_reason(e)}{refund_note}"
+        )
+        if processing_msg is not None:
+            await _safe_edit_text(processing_msg, error_text)
         else:
-            await update.message.reply_text(
-                f"❌ {service_name}: verification stopped before it finished\n"
-                f"Verification ID: {verification_id}\n"
-                f"Reason: {_short_reason(e)}\n\n"
-                f"Refunded {VERIFY_COST} credit(s); this does not refund any solver fee.",
-            )
-    finally:
-        try:
-            verifier.close()
-        except Exception:
-            pass
+            await update.message.reply_text(error_text)
 
 
 async def verify_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
