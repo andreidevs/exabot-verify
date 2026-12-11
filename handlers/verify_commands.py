@@ -364,10 +364,28 @@ async def _handle_standard_verification(
         try:
             # Open the real browser first, so the HTTP requests below carry the
             # browser's User-Agent and cookies instead of an empty one.
-            try:
-                verifier.open_browser(headless=False)
-            except Exception as exc:
-                early_reply = f"Browser unavailable: {exc}"
+            # A Decodo/residential session sometimes fails the first open;
+            # one retry with a fresh sticky session covers that without
+            # burning a new verification link.
+            last_exc = None
+            for attempt in (1, 2):
+                try:
+                    verifier.open_browser(headless=False)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "Browser open attempt %d failed: %s", attempt, exc
+                    )
+                    try:
+                        verifier.close()
+                    except Exception:
+                        pass
+                    verifier.session_id = None
+                    verifier._browser = None
+            if last_exc is not None:
+                early_reply = f"Browser unavailable: {last_exc}"
                 return None
 
             problem = verifier.check_problem()

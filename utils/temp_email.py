@@ -59,9 +59,14 @@ def is_enabled() -> bool:
 
 
 def provider_name() -> str:
-    """Return the configured provider (``guerrilla``, ``mailtm`` or ``mailgw``)."""
-    value = (os.getenv("TEMP_EMAIL_PROVIDER") or "guerrilla").strip().lower()
-    return value if value in ("guerrilla", "mailtm", "mailgw") else "guerrilla"
+    """Return the configured provider (``mailtm``, ``mailgw`` or ``guerrilla``).
+
+    mail.tm is the default: Guerrilla's domains (guerrillamailblock.com and
+    the sharklasers family) are widely fingerprinted and a frequent
+    fraudRulesReject signal. Guerrilla stays as the last fallback.
+    """
+    value = (os.getenv("TEMP_EMAIL_PROVIDER") or "mailtm").strip().lower()
+    return value if value in ("guerrilla", "mailtm", "mailgw") else "mailtm"
 
 
 def _api_timeout() -> float:
@@ -398,7 +403,7 @@ def create_inbox(
     if not is_enabled():
         return None
     name = (provider or provider_name()).strip().lower()
-    order = [name] + [candidate for candidate in ("guerrilla", "mailtm", "mailgw") if candidate != name]
+    order = [name] + [candidate for candidate in ("mailtm", "mailgw", "guerrilla") if candidate != name]
     for candidate in order:
         try:
             if candidate == "mailtm":
