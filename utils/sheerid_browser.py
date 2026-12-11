@@ -33,7 +33,9 @@ class _PrivacyFilter(logging.Filter):
 
             msg = record.getMessage()
             msg = re.sub(r"\b[a-f0-9]{20,}\b", "********", msg)
-            msg = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "***.***.***.***", msg)
+            msg = re.sub(r"(?i)(emailToken=)[A-Za-z0-9_-]+", r"\1******", msg)
+            # Не маскируем версию браузера вида Chrome/136.0.7103.25, только реальные IPv4.
+            msg = re.sub(r"(?<![/\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", "***.***.***.***", msg)
             record.msg = msg
             record.args = ()
         except Exception:
@@ -154,20 +156,30 @@ IDENTITY_SCRIPT = r"""
     const ua = navigator.userAgent || '';
     const m = ua.match(/Chrome\/(\d+)/);
     const version = m ? m[1] : '136';
-    const brands = [
+    const isMac = /Mac/i.test(ua);
+    const isLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
+    const platformName = isMac ? 'macOS' : (isLinux ? 'Linux' : 'Windows');
+    const navPlatform = isMac ? 'MacIntel' : (isLinux ? 'Linux x86_64' : 'Win32');
+    const platformVersion = isMac ? '14.0.0' : (isLinux ? '6.1.0' : '10.0.0');
+    const nativeUaData = navigator.userAgentData;
+    const nativeBrands =
+      nativeUaData && Array.isArray(nativeUaData.brands) && nativeUaData.brands.length
+        ? nativeUaData.brands.map((b) => ({ brand: b.brand, version: String(b.version) }))
+        : null;
+    const brands = nativeBrands || [
       { brand: 'Not.A/Brand', version: '99' },
       { brand: 'Chromium', version: version },
       { brand: 'Google Chrome', version: version }
     ];
     const uaData = {
       brands: brands,
-      platform: 'Windows',
+      platform: platformName,
       mobile: false,
       getHighEntropyValues: async () => ({
         brands: brands,
         fullVersionList: brands,
-        platform: 'Windows',
-        platformVersion: '10.0.0',
+        platform: platformName,
+        platformVersion: platformVersion,
         mobile: false,
         architecture: 'x86',
         bitness: '64',
@@ -181,7 +193,7 @@ IDENTITY_SCRIPT = r"""
       } catch (e) {}
     };
     define('userAgentData', () => uaData);
-    define('platform', () => 'Win32');
+    define('platform', () => navPlatform);
     define('language', () => 'en-US');
     define('languages', () => ['en-US', 'en']);
     // plugins
@@ -277,6 +289,7 @@ class SheerIDBrowser:
         self.user_agent = ""
         self.cookies: list = []
         self._last_url = ""
+        self._wire_headers: Dict[str, str] = {}
         self.creation_mode = "reused" if "verificationId" in (url or "") else "created"
 
     def open(self) -> "SheerIDBrowser":
@@ -341,6 +354,30 @@ class SheerIDBrowser:
             )
             response = None
             navigation_error = None
+            target_origin = _url_origin(self.url)
+
+            def capture_wire_headers(request) -> None:
+                # Запоминаем реальные сетевые заголовки Chromium на целевом домене,
+                # чтобы httpx и fallback-запросы отправляли точно такие же client hints.
+                if self._wire_headers:
+                    return
+                try:
+                    req_url = getattr(request, "url", "") or ""
+                    if target_origin and _url_origin(req_url) != target_origin:
+                        return
+                    try:
+                        hdrs = request.all_headers()
+                    except Exception:
+                        hdrs = request.headers
+                    if not isinstance(hdrs, dict):
+                        return
+                    lowered = {str(k).lower(): str(v) for k, v in hdrs.items() if v}
+                    if lowered.get("user-agent") or lowered.get("sec-ch-ua"):
+                        self._wire_headers = lowered
+                except Exception:
+                    return
+
+            self.page.on("request", capture_wire_headers)
             try:
                 response = self.page.goto(
                     self.url, wait_until="domcontentloaded", timeout=90000
@@ -357,6 +394,11 @@ class SheerIDBrowser:
                 # the page may still have rendered. Wait briefly, then continue.
                 try:
                     self.page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
+            finally:
+                try:
+                    self.page.remove_listener("request", capture_wire_headers)
                 except Exception:
                     pass
             status = response.status if response is not None else None
@@ -632,9 +674,10 @@ class SheerIDBrowser:
         }
         """
         info = self.page.evaluate(script) if self.page is not None else {}
-        user_agent = info.get("ua") or self.user_agent
-        language = info.get("languages") or info.get("language") or "en-US"
-        brands = info.get("brands") or ""
+        wire = getattr(self, "_wire_headers", None) or {}
+        user_agent = wire.get("user-agent") or info.get("ua") or self.user_agent
+        language = wire.get("accept-language") or info.get("languages") or info.get("language") or "en-US"
+        brands = wire.get("sec-ch-ua") or info.get("brands") or ""
         brands_empty = not brands
         if brands_empty:
             logger.warning("brands empty in page; UA hint applied")
@@ -645,8 +688,9 @@ class SheerIDBrowser:
                 f'"Not.A/Brand";v="99", "Chromium";v="{ver}", '
                 f'"Google Chrome";v="{ver}"'
             )
-        platform = (info.get("platform") or "").strip()
-        # Приоритет у navigator.userAgentData.platform, чтобы sec-ch-ua-platform совпадал со страницей.
+        wire_platform = (wire.get("sec-ch-ua-platform") or "").strip().strip('"')
+        platform = wire_platform or (info.get("platform") or "").strip()
+        # Приоритет: реальный заголовок sec-ch-ua-platform от Chromium -> navigator.userAgentData -> UA.
         if platform:
             platform_str = platform
         elif "Mac" in (user_agent or ""):

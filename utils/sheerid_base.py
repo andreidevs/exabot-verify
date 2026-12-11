@@ -33,8 +33,9 @@ class _PrivacyFilter(logging.Filter):
             msg = record.getMessage()
             # verificationId / session_id / nonce / trace_id (hex)
             msg = re.sub(r"\b[a-f0-9]{20,}\b", "********", msg)
-            # IPv4 addresses
-            msg = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "***.***.***.***", msg)
+            msg = re.sub(r"(?i)(emailToken=)[A-Za-z0-9_-]+", r"\1******", msg)
+            # Не маскируем версию браузера вида Chrome/136.0.7103.25, только реальные IPv4.
+            msg = re.sub(r"(?<![/\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", "***.***.***.***", msg)
             record.msg = msg
             record.args = ()
         except Exception:
@@ -213,6 +214,7 @@ class BaseSheerIDVerifier:
         self._expected_step = None
         self._state_check_consumed = False
         self._checked_step = None
+        self._checked_step_ts = 0.0
         # Start the first attempt automatically so _send_request never raises
         # "No open attempt" when a caller forgets to call _new_attempt.
         self._new_attempt()
@@ -755,6 +757,8 @@ class BaseSheerIDVerifier:
         self.session_id = uuid.uuid4().hex
         self.exit_ip = None
         self._last_exit_ip_check_ts = 0.0
+        self._checked_step = None
+        self._checked_step_ts = 0.0
         self.creation_mode = "reused" if self.verification_id else "created"
 
         # Rotate the free proxy between attempts only.
@@ -1482,7 +1486,6 @@ class BaseSheerIDVerifier:
             )
             logger.info("Built the email link from the token: %s", link)
         if link and self._browser is not None:
-            logger.info("Browser opens %s", link)
             state = self._open_email_link(link)
             if state is not None:
                 return state
@@ -1637,30 +1640,50 @@ class BaseSheerIDVerifier:
         Works on the current HTTP client and profile; no new object is created.
         """
         self._checked_step = None
+        self._checked_step_ts = 0.0
+        state, status = None, None
         try:
             state, status = self._verification_state()
             if isinstance(state, dict):
                 step = state.get("currentStep")
                 self._checked_step = step if isinstance(step, str) else None
+                self._checked_step_ts = time.monotonic()
         except Exception:
             pass
-        return self._link_problem_from_state(allow_email_loop=allow_email_loop)
+        return self._link_problem_from_state(
+            allow_email_loop=allow_email_loop,
+            state=state,
+            status=status,
+            has_state=True,
+        )
 
     def check_step(self) -> str:
         """Return the step SheerID reports for this verifier (instance version)."""
+        # Переиспользуем шаг, только что полученный в check_problem(), без лишнего GET.
+        cached_step = getattr(self, "_checked_step", None)
+        cached_ts = getattr(self, "_checked_step_ts", 0.0) or 0.0
+        if cached_step and cached_ts and (time.monotonic() - cached_ts) < 5.0:
+            return cached_step
         try:
             state, _ = self._verification_state()
             step = state.get("currentStep") if isinstance(state, dict) else None
             self._checked_step = step if isinstance(step, str) else None
+            self._checked_step_ts = time.monotonic()
             return step if isinstance(step, str) else ""
         except Exception as exc:
             logger.info("Link step check skipped (%s)", exc)
             return ""
 
-
-    def _link_problem_from_state(self, allow_email_loop: bool = False) -> Optional[str]:
+    def _link_problem_from_state(
+        self,
+        allow_email_loop: bool = False,
+        state: Optional[Dict] = None,
+        status: Optional[int] = None,
+        has_state: bool = False,
+    ) -> Optional[str]:
         """Return a user message when the link is already done or dead."""
-        state, status = self._verification_state()
+        if not has_state:
+            state, status = self._verification_state()
         if state is None:
             if status == 404:
                 return (
@@ -2210,6 +2233,9 @@ class BaseSheerIDVerifier:
             step_name = "collectStudentPersonalInfo"
         elif "emailLoop" in url:
             step_name = "emailLoop"
+        if method.upper() != "GET":
+            self._checked_step = None
+            self._checked_step_ts = 0.0
         if not self.check_exit_ip_stable(
             force=(method.upper() == "POST" and bool(step_name))
         ):

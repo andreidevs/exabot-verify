@@ -399,6 +399,56 @@ class BrowserOriginGuardTests(unittest.TestCase):
         identity_fallback = browser.read_identity()
         self.assertEqual(identity_fallback["sec_ch_ua_platform"], '"Linux"')
 
+    def test_read_identity_prefers_captured_wire_headers(self):
+        browser = sheerid_browser.SheerIDBrowser("abc123", self.OFFER_URL)
+        browser._wire_headers = {
+            "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/136.0.7103.25",
+            "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
+            "sec-ch-ua-platform": '"Linux"',
+            "accept-language": "en-US,en;q=0.9",
+        }
+        browser.page = _FakePage(
+            self.OFFER_URL,
+            evaluate_handler=lambda _s, _a: {
+                "ua": "Mozilla/5.0 (Windows NT 10.0) Chrome/136.0.0.0",
+                "language": "en-US",
+                "languages": "en-US",
+                "brands": '"Google Chrome";v="136"',
+                "mobile": "?0",
+                "platform": "Windows",
+            },
+        )
+
+        identity = browser.read_identity()
+        self.assertEqual(
+            identity["user_agent"],
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/136.0.7103.25",
+        )
+        self.assertEqual(
+            identity["sec_ch_ua"],
+            '"Not.A/Brand";v="99", "Chromium";v="136"',
+        )
+        self.assertEqual(identity["sec_ch_ua_platform"], '"Linux"')
+
+    def test_privacy_filter_keeps_chrome_version_and_masks_ip_and_email_token(self):
+        import logging
+
+        record = logging.LogRecord(
+            name="test",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="ua=Chrome/136.0.7103.25 ip=203.0.113.5 link=https://x/?emailToken=248144&id=6b1c4f35b5c43a7ead99fb22",
+            args=(),
+            exc_info=None,
+        )
+        sheerid_browser._PrivacyFilter().filter(record)
+        self.assertIn("Chrome/136.0.7103.25", record.msg)
+        self.assertIn("ip=***.***.***.***", record.msg)
+        self.assertIn("emailToken=******", record.msg)
+        self.assertNotIn("248144", record.msg)
+        self.assertNotIn("6b1c4f35b5c43a7ead99fb22", record.msg)
+
 
 if __name__ == "__main__":
     unittest.main()

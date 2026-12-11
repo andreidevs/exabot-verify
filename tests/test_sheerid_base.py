@@ -522,6 +522,21 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
         self.assertTrue(verifier.check_exit_ip_stable(force=True))
         self.assertEqual(len(calls), 2)
 
+    def test_check_problem_then_check_step_issues_single_state_get(self):
+        verifier = BaseSheerIDVerifier(verification_id="abc")
+        self.addCleanup(verifier.close)
+        calls = []
+
+        def fake_state():
+            calls.append(1)
+            return {"currentStep": "collectStudentPersonalInfo"}, 200
+
+        verifier._verification_state = fake_state
+
+        self.assertIsNone(verifier.check_problem())
+        self.assertEqual(verifier.check_step(), "collectStudentPersonalInfo")
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
