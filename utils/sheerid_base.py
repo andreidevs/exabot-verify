@@ -1335,13 +1335,6 @@ class BaseSheerIDVerifier:
         self.inbox = None
         if inbox is None:
             return
-        closer = getattr(inbox, "close", None)
-        if callable(closer):
-            try:
-                closer()
-                return
-            except Exception:
-                pass
         client = getattr(inbox, "_client", None)
         if client is not None:
             try:
@@ -1953,9 +1946,11 @@ class BaseSheerIDVerifier:
         self._require_step_success(f"Step '{collect_step}'", payload, status)
         self._email_submitted_now = True
         if payload.get("currentStep") == "emailLoop":
-            # Если код вводит сам пользователь (email_token_provider), сразу ждём его
-            # без попыток отменить шаг или подменить ящик на временный.
-            if self.inbox is None and self.email_token_provider is None:
+            # School-domain address was submitted (no inbox yet). Matching
+            # university domains are often allowed to skip the loop; try that
+            # first. Only if cancel is refused do we open a temporary inbox
+            # and move the confirmation there (TEMP_EMAIL_ENABLED=1).
+            if self.inbox is None:
                 try:
                     cancelled = self._skip_email_loop()
                     if isinstance(cancelled, dict) and cancelled.get("currentStep") not in (
@@ -2107,10 +2102,6 @@ class BaseSheerIDVerifier:
             try:
                 if getattr(self, "_http_client", None) is not None:
                     self._http_client.close()
-            except Exception:
-                pass
-            try:
-                self._drop_inbox()
             except Exception:
                 pass
             try:
