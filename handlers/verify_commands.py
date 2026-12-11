@@ -351,6 +351,26 @@ async def _handle_standard_verification(
         await update.message.reply_text("Invalid SheerID URL. Please check and try again.")
         return
 
+    # В режиме SHEERID_EMAIL_MODE=manual бот спрашивает email у пользователя,
+    # подставляет его в форму и затем ждёт код/ссылку из письма.
+    if (os.getenv("SHEERID_EMAIL_MODE") or "").strip().lower() == "manual":
+        from handlers.manual_email_commands import start_manual_email_verification
+
+        await start_manual_email_verification(
+            update,
+            context,
+            db,
+            verifier_class=verifier_class,
+            command_name=command_name,
+            verification_type=verification_type,
+            service_name=service_name,
+            parse_func=parse_func,
+            cost=VERIFY_COST,
+            url=url,
+            captcha_token=captcha_token,
+        )
+        return
+
     # One verifier (one browser, one HTTP client, one profile) is used for the
     # pre-checks and for the whole verification, all on the same worker thread
     # outside the asyncio event loop (required by Playwright Sync API).

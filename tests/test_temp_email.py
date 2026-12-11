@@ -287,6 +287,7 @@ class EmailLoopCompletionTests(unittest.TestCase):
 
     def test_collect_step_uses_the_inbox(self):
         verifier = self._verifier()
+        verifier.inbox = mock.Mock(address="student@example.com")
         verifier._email_submitted_now = False
         verifier._verification_state = lambda: (
             {"verificationId": VERIFICATION_ID, "currentStep": "collectStudentPersonalInfo", "errorIds": []},
@@ -307,6 +308,33 @@ class EmailLoopCompletionTests(unittest.TestCase):
         verifier._complete_email_loop.assert_called_once_with()
         verifier._skip_email_loop.assert_not_called()
 
+    def test_collect_step_with_manual_email_token_provider_asks_user_directly(self):
+        verifier = self._verifier()
+        verifier.inbox = None
+        verifier.email_token_provider = mock.Mock(return_value="248144")
+        verifier._verification_state = lambda: (
+            {"verificationId": VERIFICATION_ID, "currentStep": "collectStudentPersonalInfo", "errorIds": []},
+            200,
+        )
+        verifier._request = lambda *args, **kwargs: (
+            {"verificationId": VERIFICATION_ID, "currentStep": "emailLoop", "errorIds": []},
+            200,
+        )
+        verifier._complete_email_loop = mock.Mock(
+            return_value={"verificationId": VERIFICATION_ID, "currentStep": "docUpload"}
+        )
+        verifier._skip_email_loop = mock.Mock()
+        verifier.prepare_email_inbox = mock.Mock()
+
+        data, _ = verifier.submit_collect_step(
+            "collectStudentPersonalInfo", {"firstName": "A", "email": "real@gmail.com"}
+        )
+
+        self.assertEqual(data["currentStep"], "docUpload")
+        verifier._complete_email_loop.assert_called_once_with()
+        verifier._skip_email_loop.assert_not_called()
+        verifier.prepare_email_inbox.assert_not_called()
+
     def test_link_already_at_the_loop_still_cancels(self):
         verifier = self._verifier()
         verifier._verification_state = lambda: (
@@ -321,6 +349,231 @@ class EmailLoopCompletionTests(unittest.TestCase):
         self.assertEqual(data["currentStep"], "docUpload")
         verifier._skip_email_loop.assert_called_once_with()
         verifier._complete_email_loop.assert_not_called()
+
+
+class FakeImapConnection:
+    """Лёгкая имитация imaplib.IMAP4_SSL для модульного тестирования ImapInbox."""
+
+    def __init__(self, folders_data, *, fail_noop=False, abort_first_search=False):
+        # folders_data: {"INBOX": {uid: raw_bytes, ...}, '"[Gmail]/Spam"': {...}}
+        self.folders_data = folders_data
+        self.fail_noop = fail_noop
+        self.abort_first_search = abort_first_search
+        self.selected = None
+        self.selected_readonly = None
+        self.logged_out = False
+        self.fetch_specs = []
+        self.selected_names = []
+
+    def noop(self):
+        if self.fail_noop:
+            raise OSError("connection dropped")
+        return "OK", [b"Success"]
+
+    def select(self, mailbox, readonly=False):
+        self.selected_names.append(mailbox)
+        if mailbox in self.folders_data:
+            self.selected = mailbox
+            self.selected_readonly = readonly
+            return "OK", [str(len(self.folders_data[mailbox])).encode("ascii")]
+        return "NO", [b"Mailbox does not exist"]
+
+    def uid(self, command, *args):
+        cmd = command.upper()
+        folder = self.folders_data.get(self.selected, {})
+        if cmd == "SEARCH":
+            if self.abort_first_search:
+                self.abort_first_search = False
+                raise OSError("EOF occurred")
+            uids = sorted(folder.keys())
+            payload = " ".join(str(u) for u in uids).encode("ascii")
+            return "OK", [payload]
+        if cmd == "FETCH":
+            uid = int(args[0])
+            spec = args[1]
+            self.fetch_specs.append(spec)
+            raw = folder.get(uid)
+            if raw is None:
+                return "NO", []
+            return "OK", [(b"1 (RFC822)", raw), b")"]
+        return "BAD", []
+
+    def logout(self):
+        self.logged_out = True
+        return "BYE", [b"Logging out"]
+
+
+def _raw_email(
+    *,
+    sender="verify@sheerid.com",
+    to="student+tag1@gmail.com",
+    subject="Get verified for Google One",
+    html_body="",
+    text_body="",
+    extra_headers=None,
+) -> bytes:
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    if html_body and text_body:
+        msg = MIMEMultipart("alternative")
+        msg.attach(MIMEText(text_body, "plain", "utf-8"))
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+    elif html_body:
+        msg = MIMEText(html_body, "html", "utf-8")
+    else:
+        msg = MIMEText(text_body or "", "plain", "utf-8")
+    msg["From"] = sender
+    msg["To"] = to
+    msg["Subject"] = subject
+    for k, v in (extra_headers or {}).items():
+        msg[k] = v
+    return msg.as_bytes()
+
+
+class ImapInboxTests(unittest.TestCase):
+    def test_infer_host_for_common_providers(self):
+        self.assertEqual(temp_email._infer_imap_host("user@gmail.com"), "imap.gmail.com")
+        self.assertEqual(
+            temp_email._infer_imap_host("user@outlook.com"), "outlook.office365.com"
+        )
+        self.assertEqual(temp_email._infer_imap_host("user@yandex.ru"), "imap.yandex.ru")
+        self.assertEqual(temp_email._infer_imap_host("user@custom.example"), "")
+
+    def test_build_address_modes(self):
+        addr, match, mode = temp_email.ImapInbox.build_address(
+            user="mybox@gmail.com", first_name="Ada", last_name="Lovelace", mode="plus"
+        )
+        self.assertEqual(mode, "plus")
+        self.assertTrue(match)
+        self.assertTrue(addr.startswith("mybox+ada"))
+        self.assertTrue(addr.endswith("@gmail.com"))
+
+        addr_c, match_c, mode_c = temp_email.ImapInbox.build_address(
+            user="inbox@gmail.com",
+            first_name="Ada",
+            last_name="Lovelace",
+            catchall_domain="students.example.com",
+        )
+        self.assertEqual(mode_c, "catchall")
+        self.assertTrue(match_c)
+        self.assertTrue(addr_c.startswith("ada.lovelace"))
+        self.assertTrue(addr_c.endswith("@students.example.com"))
+
+        addr_b, match_b, mode_b = temp_email.ImapInbox.build_address(
+            user="mybox@gmail.com", mode="base"
+        )
+        self.assertEqual((addr_b, match_b, mode_b), ("mybox@gmail.com", False, "base"))
+
+    def test_ignores_old_messages_and_filters_by_recipient_across_folders(self):
+        old_mail = _raw_email(
+            to="mybox+tagA@gmail.com",
+            text_body=f"https://services.sheerid.com/verify/{PROGRAM_ID}/?emailToken=oldtoken999",
+        )
+        other_session_mail = _raw_email(
+            to="mybox+other@gmail.com",
+            text_body=f"https://services.sheerid.com/verify/{PROGRAM_ID}/?emailToken=wrongtok888",
+        )
+        target_mail = _raw_email(
+            to="mybox+tagA@gmail.com",
+            text_body="Plain fallback without link",
+            html_body=(
+                f'<a href="https://services.sheerid.com/verify/{PROGRAM_ID}/'
+                f'?verificationId={VERIFICATION_ID}&amp;emailToken=freshTok777">Verify</a>'
+            ),
+        )
+        folders = {
+            "INBOX": {10: old_mail},
+            '"[Gmail]/Spam"': {},
+        }
+        conn = FakeImapConnection(folders)
+        inbox = temp_email.ImapInbox(
+            "mybox+tagA@gmail.com",
+            host="imap.gmail.com",
+            port=993,
+            user="mybox@gmail.com",
+            password="app-password",
+            folders=("INBOX", "[Gmail]/Spam"),
+            match_recipient=True,
+            mark_seen=False,
+            conn_factory=lambda: conn,
+        )
+        inbox._capture_baseline()
+        self.assertEqual(inbox._last_uid["INBOX"], 10)
+        # Старое письмо до старта не должно подхватываться.
+        self.assertIsNone(inbox.wait_for_token(timeout=0, interval=0))
+
+        # Приходят письмо для другой сессии в INBOX и наше письмо в [Gmail]/Spam.
+        folders["INBOX"][11] = other_session_mail
+        folders['"[Gmail]/Spam"'][5] = target_mail
+
+        token = inbox.wait_for_token(timeout=1, interval=0)
+        self.assertEqual(token, "freshTok777")
+        self.assertIn("emailToken=freshTok777", inbox.last_link)
+        self.assertTrue(all(spec == "(BODY.PEEK[])" for spec in conn.fetch_specs))
+        self.assertTrue(conn.selected_readonly)
+        inbox.close()
+        self.assertTrue(conn.logged_out)
+
+    def test_reconnects_after_connection_drop(self):
+        mail = _raw_email(
+            to="mybox@gmail.com",
+            text_body=f"https://services.sheerid.com/verify/{PROGRAM_ID}/?emailToken=reconn1234",
+        )
+        folders = {"INBOX": {}}
+        conns = [
+            FakeImapConnection(folders),
+            FakeImapConnection(folders),
+        ]
+        created = []
+
+        def factory():
+            c = conns.pop(0)
+            created.append(c)
+            return c
+
+        inbox = temp_email.ImapInbox(
+            "mybox@gmail.com",
+            host="imap.gmail.com",
+            port=993,
+            user="mybox@gmail.com",
+            password="app-password",
+            match_recipient=False,
+            conn_factory=factory,
+        )
+        inbox._capture_baseline()
+        # Имитируем разрыв соединения на первом опросе после baseline.
+        created[0].abort_first_search = True
+        folders["INBOX"][1] = mail
+        # Первая попытка упадёт на abort_first_search, wait_for_token переподключится и прочитает письмо.
+        token = inbox.wait_for_token(timeout=2, interval=0.01)
+        self.assertEqual(token, "reconn1234")
+        self.assertEqual(len(created), 2)
+        self.assertTrue(created[0].logged_out)
+
+    def test_create_inbox_imap_does_not_silently_fallback_by_default(self):
+        with mock.patch.dict(
+            "os.environ",
+            {"TEMP_EMAIL_ENABLED": "1", "TEMP_EMAIL_PROVIDER": "imap"},
+            clear=False,
+        ), mock.patch.object(
+            temp_email.ImapInbox, "create", side_effect=RuntimeError("auth failed")
+        ), mock.patch.object(
+            temp_email.GuerrillaMailInbox, "create"
+        ) as guerrilla_mock:
+            self.assertIsNone(temp_email.create_inbox("Ada", "Lovelace"))
+            guerrilla_mock.assert_not_called()
+
+    def test_verifier_close_closes_imap_inbox(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id=VERIFICATION_ID, program_id=PROGRAM_ID
+        )
+        closed = []
+        verifier.inbox = mock.Mock()
+        verifier.inbox.close.side_effect = lambda: closed.append(True)
+        verifier.close()
+        self.assertEqual(closed, [True])
+        self.assertIsNone(verifier.inbox)
 
 
 if __name__ == "__main__":

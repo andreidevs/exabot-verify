@@ -239,10 +239,21 @@ def _code_from_text(text: str) -> Optional[str]:
     return candidate if PLAIN_CODE.match(candidate) else None
 
 
-async def verify7_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database
-):
-    """Handle /verify7 - Gemini One Pro with an inbox the user can open."""
+async def start_manual_email_verification(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    db: Database,
+    *,
+    verifier_class=OneVerifier,
+    command_name: str = "/verify7",
+    verification_type: str = VERIFICATION_TYPE,
+    service_name: str = SERVICE_NAME,
+    parse_func=None,
+    cost: int = COST,
+    url: Optional[str] = None,
+    captcha_token: Optional[str] = None,
+) -> None:
+    """Запустить интерактивный сценарий: спросить email, затем спросить код/ссылку из письма."""
     if await reject_group_command(update):
         return
 
@@ -264,21 +275,24 @@ async def verify7_command(
         )
         return
 
-    if not context.args:
-        await update.message.reply_text(
-            "📘 /verify7 — Gemini One Pro with your own email\n"
-            f"{RULE}\n"
-            "/verify7 <SheerID URL>\n"
-            "\n🧩 How it works\n"
-            "• The bot picks the name on the student card.\n"
-            "• You send an email inbox you can open.\n"
-            "• SheerID sends its code there; the bot asks you for it.\n"
-            "• Send the word auto to use the bot's own temporary inbox.\n"
-            f"\n💳 Cost: {COST} credit(s)."
-        )
-        return
+    if url is None:
+        if not context.args:
+            await update.message.reply_text(
+                f"📘 {command_name} — {service_name}\n"
+                f"{RULE}\n"
+                f"{command_name} <SheerID URL>\n"
+                "\n🧩 How it works\n"
+                "• The bot picks the name on the student card.\n"
+                "• You send an email inbox you can open.\n"
+                "• SheerID sends its code there; the bot asks you for it.\n"
+                "• Send the word auto to use the bot's own temporary inbox.\n"
+                f"\n💳 Cost: {cost} credit(s)."
+            )
+            return
+        url = context.args[0]
+        if captcha_token is None and len(context.args) > 1:
+            captcha_token = context.args[1]
 
-    url = context.args[0]
     user = db.get_user(user_id)
     if not user:
         await update.message.reply_text("Please register first using /start.")
@@ -293,25 +307,20 @@ async def verify7_command(
         )
         return
 
-    if user["balance"] < COST:
+    if user["balance"] < cost:
         await update.message.reply_text(
-            f"This command costs {COST} credit(s). Your balance is "
+            f"This command costs {cost} credit(s). Your balance is "
             f"{user['balance']}.\nNo credit was taken."
         )
         return
 
-    verification_id = OneVerifier.parse_verification_id(url)
+    parser = parse_func or verifier_class.parse_verification_id
+    verification_id = parser(url)
     if not verification_id:
         await update.message.reply_text("Invalid SheerID URL. Please check and try again.")
         return
 
-    # This command supplies the emailed code itself, so a link that is already
-    # at the email step is usable here. One verifier is created here and reused
-    # later in _run, so the identity stays the same.
-    # The browser must open before the first SheerID request. The sync
-    # Playwright API cannot run inside this asyncio callback, so the browser
-    # and the two checks run first in the worker thread of _run.
-    verifier = OneVerifier(verification_id)
+    verifier = verifier_class(verification_id)
     checked_step = ""
 
     name = NameGenerator.generate()
@@ -323,17 +332,40 @@ async def verify7_command(
         "code_queue": None,
         "name": {"first_name": name["first_name"], "last_name": name["last_name"]},
         "verifier": verifier,
+        "verifier_class": verifier_class,
+        "service_name": service_name,
+        "verification_type": verification_type,
+        "cost": cost,
+        "captcha_token": captcha_token,
         "checked_step": checked_step,
     }
     local = _local_part(name["first_name"], name["last_name"])
     reply = ASK_DETAILS.format(
         first_name=name["first_name"], last_name=name["last_name"], local=local
     )
+    if cost != COST:
+        reply = reply.replace(f"Cost: {COST} credit(s)", f"Cost: {cost} credit(s)")
     question = await update.message.reply_text(
         f"🔗 ID: {verification_id}\n\n" + reply
     )
-    # Kept so the question can be removed once the answer arrives.
     _sessions[user_id]["details_message"] = question
+
+
+async def verify7_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database
+):
+    """Handle /verify7 - Gemini One Pro with an inbox the user can open."""
+    await start_manual_email_verification(
+        update,
+        context,
+        db,
+        verifier_class=OneVerifier,
+        command_name="/verify7",
+        verification_type=VERIFICATION_TYPE,
+        service_name=SERVICE_NAME,
+        parse_func=OneVerifier.parse_verification_id,
+        cost=COST,
+    )
 
 
 async def manual_email_reply(
@@ -458,15 +490,20 @@ async def _run(
     # The address is part of the title, so a status screen always shows which
     # inbox this run uses.
     auto = bool(details.get("auto"))
+    base_service_name = session.get("service_name") or SERVICE_NAME
+    verification_type = session.get("verification_type") or VERIFICATION_TYPE
+    cost = int(session.get("cost", COST))
+    verifier_class = session.get("verifier_class") or OneVerifier
+    captcha_token = session.get("captcha_token")
     shown_email = "the bot's temporary inbox" if auto else details["email"]
-    service_name = f"{SERVICE_NAME} — {shown_email}"
+    service_name = f"{base_service_name} — {shown_email}"
     status = await context.bot.send_message(
         chat_id,
         f"◐ {service_name}\n"
         f"{RULE}\n"
         f"🔗 ID: {verification_id}\n"
         f"📮 Email: {shown_email}\n"
-        f"💳 Cost: {COST} credit(s)\n"
+        f"💳 Cost: {cost} credit(s)\n"
         f"⚙️ Starting…",
     )
 
@@ -574,7 +611,7 @@ async def _run(
         verifier = session.get("verifier")
         owns_verifier = verifier is None
         if owns_verifier:
-            verifier = OneVerifier(verification_id)
+            verifier = verifier_class(verification_id)
         running["verifier"] = verifier
         try:
             # Browser first, then every SheerID request, on one identity.
@@ -586,7 +623,7 @@ async def _run(
                     raise RuntimeError(f"browser unavailable: {exc}") from exc
             # Credit is taken only after the browser is open, so a browser
             # failure never charges the user.
-            if not db.deduct_balance(user_id, COST):
+            if not db.deduct_balance(user_id, cost):
                 raise RuntimeError("could not deduct credits")
             charged["value"] = True
             problem = verifier.check_problem(allow_email_loop=True)
@@ -609,11 +646,14 @@ async def _run(
                 email = inbox.address
             else:
                 verifier.email_token_provider = ask_for_code
-            return verifier.verify(
-                first_name=details["first_name"] or None,
-                last_name=details["last_name"] or None,
-                email=email,
-            )
+            verify_kwargs = {
+                "first_name": details["first_name"] or None,
+                "last_name": details["last_name"] or None,
+                "email": email,
+            }
+            if captcha_token:
+                verify_kwargs["captcha_token"] = captcha_token
+            return verifier.verify(**verify_kwargs)
         finally:
             try:
                 verifier.close()
@@ -630,7 +670,7 @@ async def _run(
 
         db.add_verification(
             user_id,
-            VERIFICATION_TYPE,
+            verification_type,
             session["url"],
             _history_status(result),
             str(result),
@@ -638,32 +678,32 @@ async def _run(
         )
 
         if result["success"]:
-            await _safe_edit_text(status, _submission_message(result, SERVICE_NAME))
+            await _safe_edit_text(status, _submission_message(result, base_service_name))
         else:
             if charged["value"]:
-                db.add_balance(user_id, COST)
+                db.add_balance(user_id, cost)
                 charged["value"] = False
             if result.get("step_error"):
                 await _safe_edit_text(status, _step_failure_message(result))
             else:
                 await _safe_edit_text(
                     status,
-                    f"❌ {SERVICE_NAME}: verification failed\n"
+                    f"❌ {base_service_name}: verification failed\n"
                     f"{RULE}\n"
                     f"🔗 ID: {verification_id}\n"
                     f"🔍 Reason: {_short_reason(result.get('message', 'Unknown error'))}\n"
-                    f"💳 Refunded {COST} credit(s) — solver fees are not refunded.",
+                    f"💳 Refunded {cost} credit(s) — solver fees are not refunded.",
                 )
     except Exception as exc:
-        logger.error("%s verification error: %s", SERVICE_NAME, exc)
+        logger.error("%s verification error: %s", base_service_name, exc)
         if charged["value"]:
-            db.add_balance(user_id, COST)
+            db.add_balance(user_id, cost)
             charged["value"] = False
         await _safe_edit_text(
             status,
-            f"❌ {SERVICE_NAME}: stopped before it finished\n"
+            f"❌ {base_service_name}: stopped before it finished\n"
             f"{RULE}\n"
             f"🔗 ID: {verification_id}\n"
             f"🔍 Reason: {_short_reason(exc)}\n"
-            f"💳 Refunded {COST} credit(s) — solver fees are not refunded.",
+            f"💳 Refunded {cost} credit(s) — solver fees are not refunded.",
         )

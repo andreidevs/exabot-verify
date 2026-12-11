@@ -19,13 +19,18 @@ Environment:
 * ``TEMP_EMAIL_TIMEOUT`` - seconds to wait for the SheerID message (default 420).
 * ``TEMP_EMAIL_POLL`` - seconds between inbox checks (default 5).
 """
+import email
+from email import header as email_header
+from email import utils as email_utils
+import imaplib
 import logging
 import os
 import random
 import re
+import ssl
 import string
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
 
@@ -35,6 +40,33 @@ GUERRILLA_API = "https://api.guerrillamail.com/ajax.php"
 MAILTM_API = "https://api.mail.tm"
 MAILGW_API = "https://api.mail.gw"
 BROWSER_UA = "Mozilla/5.0"
+
+# Автоопределение IMAP-сервера по домену, если IMAP_HOST не задан явно.
+IMAP_HOST_BY_DOMAIN = {
+    "gmail.com": "imap.gmail.com",
+    "googlemail.com": "imap.gmail.com",
+    "outlook.com": "outlook.office365.com",
+    "hotmail.com": "outlook.office365.com",
+    "live.com": "outlook.office365.com",
+    "msn.com": "outlook.office365.com",
+    "yandex.ru": "imap.yandex.ru",
+    "yandex.com": "imap.yandex.ru",
+    "ya.ru": "imap.yandex.ru",
+    "mail.ru": "imap.mail.ru",
+    "bk.ru": "imap.mail.ru",
+    "inbox.ru": "imap.mail.ru",
+    "list.ru": "imap.mail.ru",
+    "icloud.com": "imap.mail.me.com",
+    "me.com": "imap.mail.me.com",
+    "mac.com": "imap.mail.me.com",
+    "yahoo.com": "imap.mail.yahoo.com",
+    "ymail.com": "imap.mail.yahoo.com",
+    "fastmail.com": "imap.fastmail.com",
+    "fastmail.fm": "imap.fastmail.com",
+    "zoho.com": "imap.zoho.com",
+    "gmx.com": "imap.gmx.com",
+    "gmx.net": "imap.gmx.com",
+}
 
 # The SheerID mail carries a link that ends with ``?emailToken=<token>``.
 TOKEN_IN_LINK = re.compile(r"emailToken=([A-Za-z0-9_-]+)")
@@ -59,14 +91,16 @@ def is_enabled() -> bool:
 
 
 def provider_name() -> str:
-    """Return the configured provider (``mailtm``, ``mailgw`` or ``guerrilla``).
-
-    mail.tm is the default: Guerrilla's domains (guerrillamailblock.com and
-    the sharklasers family) are widely fingerprinted and a frequent
-    fraudRulesReject signal. Guerrilla stays as the last fallback.
-    """
+    """Return the configured provider (``mailtm``, ``mailgw``, ``guerrilla`` or ``imap``)."""
     value = (os.getenv("TEMP_EMAIL_PROVIDER") or "mailtm").strip().lower()
-    return value if value in ("guerrilla", "mailtm", "mailgw") else "mailtm"
+    return value if value in ("mailtm", "mailgw", "guerrilla", "imap") else "mailtm"
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _api_timeout() -> float:
@@ -167,6 +201,16 @@ class TempInbox:
     # -- provider hooks -------------------------------------------------
     def _messages(self) -> List[Dict]:
         raise NotImplementedError
+
+    def close(self) -> None:
+        """Освободить ресурсы почтового клиента."""
+        client = getattr(self, "_client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+            self._client = None
 
     # -- shared logic ---------------------------------------------------
     def _sheerid_texts(self) -> List[str]:
@@ -396,14 +440,487 @@ class MailTmInbox(TempInbox):
         return messages
 
 
+def _decode_mime_header(value: Optional[str]) -> str:
+    """Декодировать MIME-заголовок письма (Subject/From) в обычную строку."""
+    if not value:
+        return ""
+    parts: List[str] = []
+    try:
+        decoded = email_header.decode_header(value)
+    except Exception:
+        return str(value)
+    for chunk, charset in decoded:
+        if isinstance(chunk, bytes):
+            enc = charset or "utf-8"
+            try:
+                parts.append(chunk.decode(enc, errors="replace"))
+            except LookupError:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return "".join(parts)
+
+
+def _extract_recipient_addresses(msg: email.message.Message) -> Set[str]:
+    """Собрать все email-адреса получателей из стандартных и пересылочных заголовков."""
+    raw_values: List[str] = []
+    for header_name in ("To", "Delivered-To", "X-Original-To", "Envelope-To", "Cc"):
+        raw_values.extend(msg.get_all(header_name, []) or [])
+    recipients: Set[str] = set()
+    for _, addr in email_utils.getaddresses(raw_values):
+        cleaned = (addr or "").strip().lower()
+        if cleaned and "@" in cleaned:
+            recipients.add(cleaned)
+    return recipients
+
+
+def _extract_message_body(msg: email.message.Message) -> str:
+    """Извлечь текстовую и HTML части письма для поиска ссылки/кода."""
+    chunks: List[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            disposition = (part.get("Content-Disposition") or "").lower()
+            if "attachment" in disposition:
+                continue
+            content_type = (part.get_content_type() or "").lower()
+            if content_type not in ("text/plain", "text/html"):
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                chunks.append(payload.decode(charset, errors="replace"))
+            except LookupError:
+                chunks.append(payload.decode("utf-8", errors="replace"))
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            try:
+                chunks.append(payload.decode(charset, errors="replace"))
+            except LookupError:
+                chunks.append(payload.decode("utf-8", errors="replace"))
+        else:
+            raw_payload = msg.get_payload()
+            if isinstance(raw_payload, str):
+                chunks.append(raw_payload)
+    return "\n".join(chunks)
+
+
+def _parse_uid_list(search_data: Sequence) -> List[int]:
+    """Разобрать список целочисленных UID из ответа IMAP UID SEARCH."""
+    if not search_data:
+        return []
+    first = search_data[0]
+    if not first:
+        return []
+    raw = first.decode("ascii", errors="ignore") if isinstance(first, bytes) else str(first)
+    uids: List[int] = []
+    for token in raw.split():
+        if token.isdigit():
+            uids.append(int(token))
+    uids.sort()
+    return uids
+
+
+def _quote_imap_folder(folder: str) -> str:
+    """Взять имя папки IMAP в кавычки, если в нём есть спецсимволы или пробелы."""
+    name = (folder or "INBOX").strip()
+    if not name:
+        return "INBOX"
+    if name.startswith('"') and name.endswith('"'):
+        return name
+    if any(ch in name for ch in (' ', '[', ']', '/', '\\', '&')):
+        escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return name
+
+
+def _sanitize_local_part(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9._-]+", "", (value or "").strip().lower())
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(".")
+    return cleaned
+
+
+def _infer_imap_host(address: str) -> str:
+    if "@" not in (address or ""):
+        return ""
+    domain = address.rsplit("@", 1)[1].strip().lower()
+    return IMAP_HOST_BY_DOMAIN.get(domain, "")
+
+
+def _default_imap_folders(address: str = "", host: str = "") -> Tuple[str, ...]:
+    """Подобрать список папок для поиска писем (INBOX + папка спама провайдера)."""
+    env_folders = (os.getenv("IMAP_FOLDER") or "").strip()
+    if env_folders:
+        parsed = tuple(f.strip() for f in env_folders.split(",") if f.strip())
+        if parsed:
+            return parsed
+    host_l = (host or _infer_imap_host(address) or "").lower()
+    if "gmail" in host_l:
+        return ("INBOX", "[Gmail]/Spam")
+    if "outlook" in host_l or "office365" in host_l or "icloud" in host_l:
+        return ("INBOX", "Junk")
+    if "yandex" in host_l or "mail.ru" in host_l or "yahoo" in host_l:
+        return ("INBOX", "Spam")
+    return ("INBOX",)
+
+
+def _base_email_address(address: str) -> str:
+    """Убрать +tag из email, чтобы сопоставить его с базовым логином ящика."""
+    cleaned = (address or "").strip().lower()
+    if "@" not in cleaned:
+        return cleaned
+    local, domain = cleaned.split("@", 1)
+    return f"{local.split('+', 1)[0]}@{domain}"
+
+
+class ImapInbox(TempInbox):
+    """Чтение писем подтверждения с реального почтового ящика по IMAP (Gmail, Outlook, свой домен)."""
+
+    provider = "imap"
+
+    def __init__(
+        self,
+        address: str,
+        *,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        use_ssl: bool = True,
+        folders: Sequence[str] = ("INBOX",),
+        match_recipient: bool = True,
+        mark_seen: bool = False,
+        timeout: Optional[float] = None,
+        conn_factory: Optional[Callable[[], object]] = None,
+    ):
+        super().__init__(address)
+        self._host = host
+        self._port = port
+        self._user = user
+        self._password = password
+        self._use_ssl = use_ssl
+        self._folders = tuple(f.strip() for f in folders if f and f.strip()) or ("INBOX",)
+        self._match_recipient = match_recipient
+        self._mark_seen = mark_seen
+        self._timeout = _api_timeout() if timeout is None else float(timeout)
+        self._conn_factory = conn_factory
+        self._conn = None
+        self._last_uid: Dict[str, int] = {}
+        self._seen_uids: Dict[str, Set[int]] = {folder: set() for folder in self._folders}
+
+    @staticmethod
+    def build_address(
+        *,
+        user: str,
+        first_name: str = "",
+        last_name: str = "",
+        base_address: str = "",
+        mode: str = "",
+        catchall_domain: str = "",
+    ) -> Tuple[str, bool, str]:
+        """Сформировать целевой адрес и вернуть ``(address, match_recipient, resolved_mode)``."""
+        effective_base = (base_address or user or "").strip()
+        domain_override = (catchall_domain or "").strip().lower().lstrip("@")
+        resolved_mode = (mode or "").strip().lower()
+        if not resolved_mode:
+            resolved_mode = "catchall" if domain_override else "plus"
+        if resolved_mode not in ("plus", "catchall", "base"):
+            raise ValueError(
+                f"Unsupported IMAP_ADDRESS_MODE={resolved_mode!r}; expected plus, catchall or base"
+            )
+
+        if resolved_mode == "catchall":
+            domain = domain_override
+            if not domain and "@" in effective_base:
+                domain = effective_base.rsplit("@", 1)[1].strip().lower()
+            if not domain:
+                raise RuntimeError("IMAP catchall mode requires IMAP_CATCHALL_DOMAIN or email in IMAP_USER")
+            first = _sanitize_local_part(first_name)
+            last = _sanitize_local_part(last_name)
+            digits = "".join(random.choice(string.digits) for _ in range(3))
+            if first and last:
+                local = f"{first}.{last}{digits}"
+            else:
+                local = "user" + "".join(random.choice(string.digits) for _ in range(6))
+            return f"{local}@{domain}", True, "catchall"
+
+        if "@" not in effective_base:
+            raise RuntimeError("IMAP_USER (or IMAP_ADDRESS) must be a valid email address")
+        local, domain = effective_base.split("@", 1)
+        domain = domain.strip().lower()
+        local = local.strip()
+
+        if resolved_mode == "base":
+            return f"{local}@{domain}", False, "base"
+
+        # Режим plus: user+<tag>@domain (поддерживается Gmail, Outlook, Yandex, iCloud, Fastmail).
+        root_local = local.split("+", 1)[0]
+        first = _sanitize_local_part(first_name).replace(".", "")[:10]
+        suffix = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
+        tag = f"{first}{suffix}" if first else f"v{suffix}"
+        return f"{root_local}+{tag}@{domain}", True, "plus"
+
+    @classmethod
+    def create(cls, first_name: str = "", last_name: str = "") -> "ImapInbox":
+        user = (os.getenv("IMAP_USER") or "").strip()
+        password = (os.getenv("IMAP_PASSWORD") or "").strip()
+        base_address = (os.getenv("IMAP_ADDRESS") or "").strip()
+        if not user or not password:
+            raise RuntimeError("IMAP_USER and IMAP_PASSWORD must be set for TEMP_EMAIL_PROVIDER=imap")
+
+        host = (os.getenv("IMAP_HOST") or "").strip() or _infer_imap_host(base_address or user)
+        if not host:
+            raise RuntimeError("IMAP_HOST is not set and could not be inferred from IMAP_USER")
+
+        use_ssl = _env_flag("IMAP_SSL", default=True)
+        port_raw = (os.getenv("IMAP_PORT") or "").strip()
+        if port_raw:
+            port = int(port_raw)
+        else:
+            port = 993 if use_ssl else 143
+
+        folders_raw = (os.getenv("IMAP_FOLDER") or "INBOX").strip()
+        folders = tuple(f.strip() for f in folders_raw.split(",") if f.strip()) or ("INBOX",)
+        mark_seen = _env_flag("IMAP_MARK_SEEN", default=False)
+
+        address, match_recipient, resolved_mode = cls.build_address(
+            user=user,
+            first_name=first_name,
+            last_name=last_name,
+            base_address=base_address,
+            mode=os.getenv("IMAP_ADDRESS_MODE") or "",
+            catchall_domain=os.getenv("IMAP_CATCHALL_DOMAIN") or "",
+        )
+
+        inbox = cls(
+            address,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            use_ssl=use_ssl,
+            folders=folders,
+            match_recipient=match_recipient,
+            mark_seen=mark_seen,
+        )
+        try:
+            inbox._capture_baseline()
+        except Exception:
+            inbox.close()
+            raise
+        logger.info(
+            "IMAP inbox ready: address=%s host=%s:%d folders=%s mode=%s",
+            inbox.address,
+            host,
+            port,
+            ",".join(inbox._folders),
+            resolved_mode,
+        )
+        return inbox
+
+    @classmethod
+    def from_credentials(
+        cls,
+        *,
+        email_address: str,
+        password: str,
+        host: str = "",
+        port: Optional[int] = None,
+        use_ssl: bool = True,
+        user: str = "",
+        folders: Optional[Sequence[str]] = None,
+        mark_seen: Optional[bool] = None,
+        conn_factory: Optional[Callable[[], object]] = None,
+    ) -> "ImapInbox":
+        """Открыть ImapInbox по явно переданным данным пользователя и сразу проверить вход."""
+        address = (email_address or "").strip().lower()
+        if "@" not in address:
+            raise ValueError("Некорректный email-адрес")
+        imap_password = (password or "").strip()
+        if not imap_password:
+            raise ValueError("IMAP-пароль не указан")
+        imap_user = (user or "").strip() or _base_email_address(address)
+        imap_host = (host or "").strip() or _infer_imap_host(imap_user) or _infer_imap_host(address)
+        if not imap_host:
+            raise ValueError(
+                "Не удалось определить IMAP-сервер по домену; укажите хост (например, mail.domain.com)"
+            )
+        imap_port = int(port) if port else (993 if use_ssl else 143)
+        resolved_folders = (
+            tuple(f.strip() for f in folders if f and f.strip())
+            if folders
+            else _default_imap_folders(imap_user, imap_host)
+        )
+        resolved_mark_seen = (
+            _env_flag("IMAP_MARK_SEEN", default=False)
+            if mark_seen is None
+            else bool(mark_seen)
+        )
+        # Если указан +tag или catch-all адрес (отличается от логина), фильтруем по получателю.
+        match_recipient = ("+" in address.split("@", 1)[0]) or (address != imap_user.lower())
+        inbox = cls(
+            address,
+            host=imap_host,
+            port=imap_port,
+            user=imap_user,
+            password=imap_password,
+            use_ssl=use_ssl,
+            folders=resolved_folders,
+            match_recipient=match_recipient,
+            mark_seen=resolved_mark_seen,
+            conn_factory=conn_factory,
+        )
+        try:
+            inbox._capture_baseline()
+        except Exception:
+            inbox.close()
+            raise
+        logger.info(
+            "IMAP inbox ready (user): address=%s host=%s:%d folders=%s",
+            inbox.address,
+            imap_host,
+            imap_port,
+            ",".join(inbox._folders),
+        )
+        return inbox
+
+    def _connect(self):
+        if self._conn_factory is not None:
+            conn = self._conn_factory()
+            self._conn = conn
+            return conn
+        if self._use_ssl:
+            ctx = ssl.create_default_context()
+            conn = imaplib.IMAP4_SSL(
+                self._host,
+                self._port,
+                ssl_context=ctx,
+                timeout=self._timeout,
+            )
+        else:
+            conn = imaplib.IMAP4(self._host, self._port, timeout=self._timeout)
+            caps = getattr(conn, "capabilities", ()) or ()
+            if any(str(c).upper() == "STARTTLS" for c in caps):
+                conn.starttls(ssl_context=ssl.create_default_context())
+        conn.login(self._user, self._password)
+        self._conn = conn
+        return conn
+
+    def _ensure_connection(self):
+        if self._conn is not None:
+            try:
+                status, _ = self._conn.noop()
+                if status == "OK":
+                    return self._conn
+            except Exception:
+                pass
+            self.close()
+        return self._connect()
+
+    def _select_folder(self, conn, folder: str) -> bool:
+        status, _ = conn.select(_quote_imap_folder(folder), readonly=not self._mark_seen)
+        return status == "OK"
+
+    def _capture_baseline(self) -> None:
+        """Запомнить максимальный UID в каждой папке до старта верификации, чтобы игнорировать старые письма."""
+        conn = self._ensure_connection()
+        for folder in self._folders:
+            if not self._select_folder(conn, folder):
+                logger.warning("IMAP folder %s could not be selected; skipping baseline", folder)
+                self._last_uid[folder] = 0
+                continue
+            status, data = conn.uid("SEARCH", None, "ALL")
+            uids = _parse_uid_list(data) if status == "OK" else []
+            self._last_uid[folder] = max(uids) if uids else 0
+
+    def _messages(self) -> List[Dict]:
+        conn = self._ensure_connection()
+        messages: List[Dict] = []
+        fetch_spec = "(RFC822)" if self._mark_seen else "(BODY.PEEK[])"
+        target_address = self.address.strip().lower()
+        try:
+            for folder in self._folders:
+                if not self._select_folder(conn, folder):
+                    continue
+                last_uid = self._last_uid.get(folder, 0)
+                if last_uid > 0:
+                    status, data = conn.uid("SEARCH", None, f"UID {last_uid + 1}:*")
+                else:
+                    status, data = conn.uid("SEARCH", None, "ALL")
+                if status != "OK":
+                    continue
+                uids = [
+                    uid
+                    for uid in _parse_uid_list(data)
+                    if uid > last_uid and uid not in self._seen_uids.setdefault(folder, set())
+                ]
+                for uid in uids:
+                    self._seen_uids[folder].add(uid)
+                    if uid > self._last_uid.get(folder, 0):
+                        self._last_uid[folder] = uid
+                    f_status, f_data = conn.uid("FETCH", str(uid), fetch_spec)
+                    if f_status != "OK" or not f_data:
+                        continue
+                    raw_bytes = None
+                    for item in f_data:
+                        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                            raw_bytes = bytes(item[1])
+                            break
+                    if not raw_bytes:
+                        continue
+                    msg = email.message_from_bytes(raw_bytes)
+                    if self._match_recipient:
+                        recipients = _extract_recipient_addresses(msg)
+                        if recipients and target_address not in recipients:
+                            continue
+                    sender = _decode_mime_header(msg.get("From"))
+                    subject = _decode_mime_header(msg.get("Subject"))
+                    body = _extract_message_body(msg)
+                    logger.info(
+                        "IMAP inbox message from %s: %s (folder=%s)",
+                        sender,
+                        subject,
+                        folder,
+                    )
+                    messages.append(
+                        {"sender": sender, "subject": subject, "body": body}
+                    )
+        except Exception:
+            # Сбрасываем соединение, чтобы следующая итерация wait_for_token переподключилась чисто.
+            self.close()
+            raise
+        return messages
+
+    def close(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+
+
 def create_inbox(
     first_name: str = "", last_name: str = "", provider: Optional[str] = None
 ) -> Optional[TempInbox]:
-    """Create a disposable inbox, or return None when it is disabled or fails."""
+    """Create a disposable or IMAP inbox, or return None when disabled or unavailable."""
     if not is_enabled():
         return None
     name = (provider or provider_name()).strip().lower()
-    order = [name] + [candidate for candidate in ("mailtm", "mailgw", "guerrilla") if candidate != name]
+    if name == "imap":
+        try:
+            return ImapInbox.create(first_name, last_name)
+        except Exception as exc:
+            logger.error("IMAP inbox failed: %s", exc)
+            if not _env_flag("TEMP_EMAIL_IMAP_FALLBACK", default=False):
+                return None
+            order = ["mailtm", "mailgw", "guerrilla"]
+    else:
+        order = [name] + [candidate for candidate in ("mailtm", "mailgw", "guerrilla") if candidate != name]
     for candidate in order:
         try:
             if candidate == "mailtm":
