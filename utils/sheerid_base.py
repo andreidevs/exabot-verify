@@ -240,6 +240,8 @@ class BaseSheerIDVerifier:
         # Generate a sticky session id per attempt and build the proxy URL.
         if not getattr(self, "session_id", None):
             self.session_id = uuid.uuid4().hex
+        if not hasattr(self, "target_state"):
+            self.target_state = ""
         self._apply_session_proxy()
 
         # Decide creation mode from the incoming link.
@@ -275,7 +277,13 @@ class BaseSheerIDVerifier:
                 _org = str(pre.get("org") or "").lower()
                 _hosting = any(k in _org for k in hosting_keywords)
                 if _country == "US" and not _hosting:
-                    if not getattr(self, "timezone", None):
+                    # Prefer the school's timezone over the exit-IP timezone.
+                    school_tz = sheerid_browser.timezone_for_state(
+                        getattr(self, "target_state", "") or ""
+                    )
+                    if school_tz:
+                        self.timezone = school_tz
+                    elif not getattr(self, "timezone", None):
                         self.timezone = sheerid_browser.timezone_for_region(
                             pre.get("timezone") or ""
                         )
@@ -393,6 +401,19 @@ class BaseSheerIDVerifier:
         """Alias for open_browser (the per-verification browser context)."""
         return self.open_browser(headless=headless)
 
+    def set_target_state(self, state: str) -> None:
+        """Set the US state the proxy and browser timezone should target.
+
+        Call this after the school is chosen and before the browser opens so
+        the exit IP and timezone match the school region.
+        """
+        self.target_state = (state or "").strip().lower()[:2]
+        school_tz = sheerid_browser.timezone_for_state(self.target_state)
+        if school_tz:
+            self.timezone = school_tz
+        if getattr(self, "session_id", None):
+            self._apply_session_proxy()
+
     def _apply_session_proxy(self) -> None:
         """Inject session_id and US geo targeting into the proxy URL."""
         import uuid
@@ -442,8 +463,9 @@ class BaseSheerIDVerifier:
                 isp_like = any(
                     k in zone_l for k in ("isp", "dc", "datacenter", "static")
                 )
-                if not isp_like:
-                    username = f"{username}-state-ny"
+                state = (getattr(self, "target_state", "") or "ny").lower()
+                if not isp_like and state:
+                    username = f"{username}-state-{state}"
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
         # Decodo (Smartproxy) gate endpoint: user-<name>-country-us-session-<id>-sessionduration-10.
@@ -475,6 +497,9 @@ class BaseSheerIDVerifier:
                     username = f"{username}-session-{session_token}"
                 if "-sessionduration-" not in username:
                     username = f"{username}-sessionduration-10"
+                state = (getattr(self, "target_state", "") or "").lower()
+                if state and "-state-" not in username:
+                    username = f"{username}-state-{state}"
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
         self.proxy = base

@@ -42,6 +42,26 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             my_sheerid_url=config.MY_SHEERID_URL,
             captcha_solver=captcha_solver or get_solver(self.PLATFORM_KEY),
         )
+
+        # Choose the school early so proxy geo and browser timezone match it.
+        try:
+            if hasattr(config, "pick_school_id"):
+                school_id = config.pick_school_id()
+            else:
+                school_id = getattr(config, "DEFAULT_SCHOOL_ID", None)
+            school = (config.SCHOOLS.get(school_id) or {}) if school_id else {}
+            self._early_school_id = school_id
+            state = school.get("state") or ""
+            if state:
+                self.set_target_state(state)
+                logger.info(
+                    "Early geo target from school %s: state=%s",
+                    school.get("name") or school_id,
+                    state.upper(),
+                )
+        except Exception as exc:
+            logger.warning("Could not set early school geo target: %s", exc)
+
         self.install_page_url = self.normalize_url(install_page_url)
         self.external_user_id = self.parse_external_user_id(self.install_page_url)
 
@@ -142,8 +162,12 @@ class SheerIDVerifier(BaseSheerIDVerifier):
                 first_name = name["first_name"]
                 last_name = name["last_name"]
 
-            school_id = school_id or config.DEFAULT_SCHOOL_ID
+            school_id = school_id or getattr(self, '_early_school_id', None) or config.DEFAULT_SCHOOL_ID
             school = config.SCHOOLS[school_id]
+            state = school.get("state") or ""
+            if state and hasattr(self, "set_target_state"):
+                self.set_target_state(state)
+                logger.info("Proxy geo target set to school state: %s", state.upper())
 
             if not email:
                 email = self.prepare_email_inbox(

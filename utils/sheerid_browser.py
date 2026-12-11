@@ -65,6 +65,32 @@ TIMEZONE_BY_REGION = {
 }
 TIMEZONES = list(TIMEZONE_BY_REGION.values())
 
+# US state -> IANA timezone (used to match browser timezone to the school).
+STATE_TIMEZONE = {
+    "al": "America/Chicago", "ak": "America/Anchorage", "az": "America/Phoenix",
+    "ar": "America/Chicago", "ca": "America/Los_Angeles", "co": "America/Denver",
+    "ct": "America/New_York", "de": "America/New_York", "fl": "America/New_York",
+    "ga": "America/New_York", "hi": "Pacific/Honolulu", "id": "America/Boise",
+    "il": "America/Chicago", "in": "America/Indiana/Indianapolis",
+    "ia": "America/Chicago", "ks": "America/Chicago", "ky": "America/New_York",
+    "la": "America/Chicago", "me": "America/New_York", "md": "America/New_York",
+    "ma": "America/New_York", "mi": "America/Detroit", "mn": "America/Chicago",
+    "ms": "America/Chicago", "mo": "America/Chicago", "mt": "America/Denver",
+    "ne": "America/Chicago", "nv": "America/Los_Angeles", "nh": "America/New_York",
+    "nj": "America/New_York", "nm": "America/Denver", "ny": "America/New_York",
+    "nc": "America/New_York", "nd": "America/Chicago", "oh": "America/New_York",
+    "ok": "America/Chicago", "or": "America/Los_Angeles", "pa": "America/New_York",
+    "ri": "America/New_York", "sc": "America/New_York", "sd": "America/Chicago",
+    "tn": "America/Chicago", "tx": "America/Chicago", "ut": "America/Denver",
+    "vt": "America/New_York", "va": "America/New_York", "wa": "America/Los_Angeles",
+    "wv": "America/New_York", "wi": "America/Chicago", "wy": "America/Denver",
+    "dc": "America/New_York",
+}
+
+def timezone_for_state(state: str) -> str:
+    """Return an IANA timezone for a US state code, or empty string."""
+    return STATE_TIMEZONE.get((state or "").strip().lower(), "")
+
 
 def pick_viewport() -> Dict[str, int]:
     return dict(random.choice(VIEWPORT_OPTIONS))
@@ -333,11 +359,21 @@ class SheerIDBrowser:
                 launch_kwargs["proxy"] = proxy_config
                 logger.info("Browser proxy enabled: server=%s", proxy_config["server"])
             self._browser = self._pw.chromium.launch(**launch_kwargs)
-            self._context = self._browser.new_context(
-                viewport=self.viewport,
-                locale=LOCALE,
-                timezone_id=self.timezone_id,
-            )
+            # Prefer a Windows Chrome UA. Linux UAs are uncommon for student
+            # verifications and are an extra fraud signal.
+            context_kwargs = {
+                "viewport": self.viewport,
+                "locale": LOCALE,
+                "timezone_id": self.timezone_id,
+            }
+            import platform as _platform
+            if _platform.system() == "Linux":
+                context_kwargs["user_agent"] = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/136.0.0.0 Safari/537.36"
+                )
+            self._context = self._browser.new_context(**context_kwargs)
             # Must run on the context before new_page(), so every page starts
             # with the same UA-Data, platform and language.
             self._context.add_init_script(IDENTITY_SCRIPT)
