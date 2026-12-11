@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 GUERRILLA_API = "https://api.guerrillamail.com/ajax.php"
 MAILTM_API = "https://api.mail.tm"
 MAILGW_API = "https://api.mail.gw"
+# Порядок перебора одноразовых провайдеров: сначала живые, проблемный mail.gw в конце.
+DISPOSABLE_PROVIDERS = ("mailtm", "guerrilla", "mailgw")
 BROWSER_UA = "Mozilla/5.0"
 
 # Автоопределение IMAP-сервера по домену, если IMAP_HOST не задан явно.
@@ -142,8 +144,15 @@ def _sheerid_proxy() -> str:
     return value
 
 
+def _use_proxy() -> bool:
+    """Использовать ли SHEERID_PROXY для API временных почт (по умолчанию выключено)."""
+    return _env_flag("TEMP_EMAIL_USE_PROXY", default=False)
+
+
 def _proxy_kwargs() -> Dict:
-    """Keyword arguments that apply the configured proxy to an httpx client."""
+    """Вернуть настройки прокси для httpx.Client временной почты, если это явно включено."""
+    if not _use_proxy():
+        return {}
     proxy = _sheerid_proxy()
     return {"proxy": proxy} if proxy else {}
 
@@ -291,30 +300,33 @@ class GuerrillaMailInbox(TempInbox):
             headers={"User-Agent": BROWSER_UA},
             **_proxy_kwargs(),
         )
-        data = cls._call(client, f="get_email_address", site="sharklasers.com")
-        sid = data.get("sid_token")
-        address = data.get("email_addr")
-        if not sid or not address:
+        try:
+            data = cls._call(client, f="get_email_address", site="sharklasers.com")
+            sid = data.get("sid_token")
+            address = data.get("email_addr")
+            if not sid or not address:
+                raise RuntimeError("Guerrilla Mail did not return an address")
+            inbox = cls(address, sid, client)
+            local_part = cls._local_part(first_name, last_name)
+            if local_part:
+                try:
+                    updated = cls._call(
+                        client, f="set_email_user", email_user=local_part, sid_token=sid
+                    )
+                    if updated.get("email_addr"):
+                        inbox.address = updated["email_addr"]
+                except Exception as exc:
+                    logger.info("Keeping the random inbox address (%s)", exc)
+        except Exception:
             client.close()
-            raise RuntimeError("Guerrilla Mail did not return an address")
-        inbox = cls(address, sid, client)
-        local_part = cls._local_part(first_name, last_name)
-        if local_part:
-            try:
-                updated = cls._call(
-                    client, f="set_email_user", email_user=local_part, sid_token=sid
-                )
-                if updated.get("email_addr"):
-                    inbox.address = updated["email_addr"]
-            except Exception as exc:
-                logger.info("Keeping the random inbox address (%s)", exc)
+            raise
         logger.info("Temporary inbox ready: %s", inbox.address)
         return inbox
 
     @staticmethod
     def _local_part(first_name: str, last_name: str) -> str:
-        first = (first_name or "").strip().lower()
-        last = (last_name or "").strip().lower()
+        first = re.sub(r"[^a-z0-9]+", "", (first_name or "").strip().lower())
+        last = re.sub(r"[^a-z0-9]+", "", (last_name or "").strip().lower())
         digits = "".join(random.choice(string.digits) for _ in range(3))
         if first and last:
             return f"{first}.{last}{digits}"
@@ -367,51 +379,160 @@ class MailTmInbox(TempInbox):
 
     provider = "mailtm"
 
-    def __init__(self, address: str, password: str, token: str, client: httpx.Client, api_base: str = MAILTM_API):
+    def __init__(
+        self,
+        address: str,
+        password: str,
+        token: str,
+        client: httpx.Client,
+        api_base: str = MAILTM_API,
+        provider_label: Optional[str] = None,
+    ):
         super().__init__(address)
         self._password = password
         self._token = token
         self._client = client
         self._api_base = api_base.rstrip("/")
+        if provider_label:
+            self.provider = provider_label
+        elif "mail.gw" in self._api_base:
+            self.provider = "mailgw"
         self._seen: set = set()
 
+    @staticmethod
+    def _local_part(first_name: str, last_name: str) -> str:
+        """Сформировать имя ящика без точек, т.к. mail.tm удаляет точки при регистрации."""
+        first = re.sub(r"[^a-z0-9]+", "", (first_name or "").strip().lower())
+        last = re.sub(r"[^a-z0-9]+", "", (last_name or "").strip().lower())
+        digits = "".join(random.choice(string.digits) for _ in range(4))
+        if first and last:
+            return f"{first}{last}{digits}"
+        if first:
+            return f"{first}{digits}"
+        return "user" + "".join(random.choice(string.digits) for _ in range(6))
+
+    @staticmethod
+    def _extract_domains(payload) -> List[str]:
+        """Извлечь список доступных доменов из JSON-LD (hydra:member) или обычного списка."""
+        if isinstance(payload, dict):
+            raw_items = payload.get("hydra:member")
+            if raw_items is None:
+                raw_items = payload.get("member") or payload.get("domains") or []
+        elif isinstance(payload, list):
+            raw_items = payload
+        else:
+            raw_items = []
+
+        active: List[str] = []
+        fallback: List[str] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("domain") or "").strip().lower()
+            if not name:
+                continue
+            fallback.append(name)
+            if item.get("isActive", True) and not item.get("isPrivate", False):
+                active.append(name)
+        return active or fallback
+
+    @staticmethod
+    def _combine_body(data: Dict) -> str:
+        """Объединить text и html (который в mail.tm приходит списком строк) для поиска ссылки."""
+        parts: List[str] = []
+        text = data.get("text")
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+        html = data.get("html")
+        if isinstance(html, list):
+            joined = "\n".join(str(chunk) for chunk in html if chunk)
+            if joined.strip():
+                parts.append(joined)
+        elif isinstance(html, str) and html.strip():
+            parts.append(html)
+        return "\n".join(parts)
+
     @classmethod
-    def create(cls, first_name: str = "", last_name: str = "", api_base: str = MAILTM_API) -> "MailTmInbox":
+    def create(
+        cls,
+        first_name: str = "",
+        last_name: str = "",
+        api_base: str = MAILTM_API,
+        provider_label: Optional[str] = None,
+    ) -> "MailTmInbox":
         api_base = api_base.rstrip("/")
         client = httpx.Client(
             timeout=httpx.Timeout(_api_timeout(), connect=min(6.0, _api_timeout())),
             headers={"User-Agent": BROWSER_UA},
             **_proxy_kwargs(),
         )
-        domains = client.get(f"{api_base}/domains").json()
-        domain = ""
-        if isinstance(domains, list) and domains:
-            domain = str(domains[0].get("domain") or "")
-        if not domain:
-            client.close()
-            raise RuntimeError(f"{api_base} returned no domain")
-        local_part = GuerrillaMailInbox._local_part(first_name, last_name)
-        address = f"{local_part}@{domain}"
-        password = "".join(
-            random.choice(string.ascii_letters + string.digits) for _ in range(16)
-        )
-        created = client.post(
-            f"{api_base}/accounts", json={"address": address, "password": password}
-        )
-        if created.status_code not in (200, 201):
-            client.close()
-            raise RuntimeError(
-                f"{api_base} refused the account (HTTP {created.status_code})"
+        try:
+            domains_response = client.get(f"{api_base}/domains")
+            domains_response.raise_for_status()
+            domains = cls._extract_domains(domains_response.json())
+            if not domains:
+                raise RuntimeError(f"{api_base} returned no domain")
+            domain = domains[0]
+            password = "".join(
+                random.choice(string.ascii_letters + string.digits) for _ in range(16)
             )
-        token_response = client.post(
-            f"{api_base}/token", json={"address": address, "password": password}
-        )
-        token = (token_response.json() or {}).get("token") if token_response.status_code == 200 else ""
-        if not token:
+            created = None
+            address = ""
+            # При 422 (адрес уже занят) повторяем с новым случайным суффиксом.
+            for attempt in range(2):
+                local_part = cls._local_part(first_name, last_name)
+                if attempt > 0:
+                    extra = "".join(random.choice(string.digits) for _ in range(3))
+                    local_part = f"{local_part}{extra}"
+                address = f"{local_part}@{domain}"
+                created = client.post(
+                    f"{api_base}/accounts", json={"address": address, "password": password}
+                )
+                if created.status_code in (200, 201):
+                    break
+                if created.status_code != 422:
+                    break
+            if created is None or created.status_code not in (200, 201):
+                status = created.status_code if created is not None else "unknown"
+                raise RuntimeError(f"{api_base} refused the account (HTTP {status})")
+
+            # Используем адрес из ответа сервера: mail.tm может нормализовать его (например, убрать точки).
+            try:
+                created_payload = created.json() or {}
+            except Exception:
+                created_payload = {}
+            actual_address = (
+                str(created_payload.get("address") or "").strip()
+                if isinstance(created_payload, dict)
+                else ""
+            ) or address
+
+            token_response = client.post(
+                f"{api_base}/token",
+                json={"address": actual_address, "password": password},
+            )
+            token_payload = token_response.json() if token_response.status_code == 200 else {}
+            token = (
+                str(token_payload.get("token") or "").strip()
+                if isinstance(token_payload, dict)
+                else ""
+            )
+            if not token:
+                raise RuntimeError(
+                    f"{api_base} did not return a token (HTTP {token_response.status_code})"
+                )
+        except Exception:
             client.close()
-            raise RuntimeError("mail.tm did not return a token")
-        logger.info("Temporary inbox ready: %s", address)
-        return cls(address, password, token, client, api_base=api_base)
+            raise
+        logger.info("Temporary inbox ready: %s", actual_address)
+        return cls(
+            actual_address,
+            password,
+            token,
+            client,
+            api_base=api_base,
+            provider_label=provider_label,
+        )
 
     def _messages(self) -> List[Dict]:
         headers = {"Authorization": f"Bearer {self._token}"}
@@ -430,11 +551,15 @@ class MailTmInbox(TempInbox):
             detail.raise_for_status()
             data = detail.json() or {}
             self._seen.add(message_id)
+            sender = (data.get("from") or {}).get("address") or ""
+            subject = data.get("subject") or ""
+            body = self._combine_body(data)
+            logger.info("Temporary inbox message from %s: %s", sender, subject)
             messages.append(
                 {
-                    "sender": ((data.get("from") or {}).get("address") or ""),
-                    "subject": data.get("subject") or "",
-                    "body": data.get("text") or data.get("html") or "",
+                    "sender": sender,
+                    "subject": subject,
+                    "body": body,
                 }
             )
         return messages
@@ -918,15 +1043,19 @@ def create_inbox(
             logger.error("IMAP inbox failed: %s", exc)
             if not _env_flag("TEMP_EMAIL_IMAP_FALLBACK", default=False):
                 return None
-            order = ["mailtm", "mailgw", "guerrilla"]
+            order = list(DISPOSABLE_PROVIDERS)
     else:
-        order = [name] + [candidate for candidate in ("mailtm", "mailgw", "guerrilla") if candidate != name]
+        order = [name] + [candidate for candidate in DISPOSABLE_PROVIDERS if candidate != name]
     for candidate in order:
         try:
             if candidate == "mailtm":
-                return MailTmInbox.create(first_name, last_name, api_base=MAILTM_API)
+                return MailTmInbox.create(
+                    first_name, last_name, api_base=MAILTM_API, provider_label="mailtm"
+                )
             if candidate == "mailgw":
-                return MailTmInbox.create(first_name, last_name, api_base=MAILGW_API)
+                return MailTmInbox.create(
+                    first_name, last_name, api_base=MAILGW_API, provider_label="mailgw"
+                )
             return GuerrillaMailInbox.create(first_name, last_name)
         except Exception as exc:
             logger.warning("Temporary inbox (%s) failed: %s", candidate, exc)

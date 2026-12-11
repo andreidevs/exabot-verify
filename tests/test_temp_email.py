@@ -162,6 +162,171 @@ class GuerrillaInboxTests(unittest.TestCase):
             self.assertIsNone(temp_email.create_inbox("A", "B"))
 
 
+class MailTmFakeResponse:
+    def __init__(self, data, status_code=200):
+        self._data = data
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._data
+
+
+class MailTmFakeClient:
+    """Минимальная имитация httpx.Client для тестирования MailTmInbox."""
+
+    def __init__(self, get_responses=None, post_responses=None):
+        self.get_responses = list(get_responses or [])
+        self.post_responses = list(post_responses or [])
+        self.get_calls = []
+        self.post_calls = []
+        self.closed = False
+
+    def get(self, url, headers=None):
+        self.get_calls.append((url, headers))
+        resp = self.get_responses.pop(0)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+    def post(self, url, json=None, headers=None):
+        self.post_calls.append((url, json, headers))
+        resp = self.post_responses.pop(0)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+    def close(self):
+        self.closed = True
+
+
+class MailTmInboxTests(unittest.TestCase):
+    def test_create_parses_hydra_domains_and_uses_normalized_address_for_token(self):
+        fake_client = MailTmFakeClient(
+            get_responses=[
+                MailTmFakeResponse(
+                    {
+                        "hydra:member": [
+                            {"domain": "old.example", "isActive": False},
+                            {"domain": "euploading.com", "isActive": True, "isPrivate": False},
+                        ]
+                    }
+                )
+            ],
+            post_responses=[
+                # Сервер нормализовал адрес в ответе /accounts.
+                MailTmFakeResponse({"address": "normalized@euploading.com"}, status_code=201),
+                MailTmFakeResponse({"token": "jwt-token-123"}, status_code=200),
+            ],
+        )
+        with mock.patch.object(temp_email.httpx, "Client", return_value=fake_client):
+            inbox = temp_email.MailTmInbox.create("Alex", "O'Brien")
+
+        self.assertEqual(inbox.address, "normalized@euploading.com")
+        self.assertEqual(inbox.provider, "mailtm")
+        # В /accounts ушёл очищенный адрес без точек и апострофов.
+        account_url, account_body, _ = fake_client.post_calls[0]
+        self.assertTrue(account_url.endswith("/accounts"))
+        self.assertTrue(account_body["address"].startswith("alexobrien"))
+        self.assertTrue(account_body["address"].endswith("@euploading.com"))
+        # В /token ушёл именно нормализованный адрес из ответа /accounts.
+        token_url, token_body, _ = fake_client.post_calls[1]
+        self.assertTrue(token_url.endswith("/token"))
+        self.assertEqual(token_body["address"], "normalized@euploading.com")
+        self.assertFalse(fake_client.closed)
+
+    def test_create_retries_once_on_422_collision(self):
+        fake_client = MailTmFakeClient(
+            get_responses=[MailTmFakeResponse([{"domain": "euploading.com", "isActive": True}])],
+            post_responses=[
+                MailTmFakeResponse({"detail": "address already used"}, status_code=422),
+                MailTmFakeResponse({"address": "alexross9999@euploading.com"}, status_code=201),
+                MailTmFakeResponse({"token": "jwt-retry"}, status_code=200),
+            ],
+        )
+        with mock.patch.object(temp_email.httpx, "Client", return_value=fake_client):
+            inbox = temp_email.MailTmInbox.create("Alex", "Ross")
+
+        self.assertEqual(inbox.address, "alexross9999@euploading.com")
+        self.assertEqual(len(fake_client.post_calls), 3)
+
+    def test_create_closes_client_on_error(self):
+        fake_client = MailTmFakeClient(get_responses=[RuntimeError("network down")])
+        with mock.patch.object(temp_email.httpx, "Client", return_value=fake_client):
+            with self.assertRaises(RuntimeError):
+                temp_email.MailTmInbox.create("Alex", "Ross")
+        self.assertTrue(fake_client.closed)
+
+    def test_messages_handles_html_list_and_extracts_link(self):
+        fake_client = MailTmFakeClient(
+            get_responses=[
+                MailTmFakeResponse({"hydra:member": [{"id": "msg-1"}]}),
+                MailTmFakeResponse(
+                    {
+                        "id": "msg-1",
+                        "from": {"address": "verify@sheerid.com"},
+                        "subject": "Verify your email",
+                        "text": "",
+                        "html": [
+                            "<p>Click below:</p>",
+                            f'<a href="https://services.sheerid.com/verify/{PROGRAM_ID}/?emailToken=tokHtmlList99">Verify</a>',
+                        ],
+                    }
+                ),
+            ]
+        )
+        inbox = temp_email.MailTmInbox("alex@euploading.com", "pw", "jwt", fake_client)
+        token = inbox.wait_for_token(timeout=1, interval=0)
+        self.assertEqual(token, "tokHtmlList99")
+        self.assertIn("emailToken=tokHtmlList99", inbox.last_link)
+
+    def test_provider_fallback_prefers_guerrilla_before_mailgw(self):
+        tried = []
+
+        def fake_mailtm(first, last, api_base=temp_email.MAILTM_API, provider_label=None):
+            tried.append(provider_label or api_base)
+            raise RuntimeError("down")
+
+        sentinel = mock.Mock(address="fallback@sharklasers.com")
+
+        def fake_guerrilla(first, last):
+            tried.append("guerrilla")
+            return sentinel
+
+        with mock.patch.dict(
+            "os.environ", {"TEMP_EMAIL_ENABLED": "1", "TEMP_EMAIL_PROVIDER": "mailtm"}
+        ), mock.patch.object(
+            temp_email.MailTmInbox, "create", side_effect=fake_mailtm
+        ), mock.patch.object(
+            temp_email.GuerrillaMailInbox, "create", side_effect=fake_guerrilla
+        ):
+            inbox = temp_email.create_inbox("Alex", "Ross")
+
+        self.assertIs(inbox, sentinel)
+        self.assertEqual(tried, ["mailtm", "guerrilla"])
+
+    def test_proxy_is_disabled_by_default_for_temp_email(self):
+        with mock.patch.dict(
+            "os.environ",
+            {"SHEERID_PROXY": "http://user:pass@127.0.0.1:8080", "TEMP_EMAIL_USE_PROXY": ""},
+            clear=False,
+        ):
+            self.assertEqual(temp_email._proxy_kwargs(), {})
+
+        with mock.patch.dict(
+            "os.environ",
+            {"SHEERID_PROXY": "http://user:pass@127.0.0.1:8080", "TEMP_EMAIL_USE_PROXY": "1"},
+            clear=False,
+        ):
+            self.assertEqual(
+                temp_email._proxy_kwargs(),
+                {"proxy": "http://user:pass@127.0.0.1:8080"},
+            )
+
+
 class EmailLoopCompletionTests(unittest.TestCase):
     def _verifier(self):
         verifier = BaseSheerIDVerifier(
