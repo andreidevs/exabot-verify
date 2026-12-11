@@ -105,6 +105,7 @@ class BaseSheerIDVerifier:
     # for document review.
     MAX_UPLOAD_BYTES = 10_000_000
     SUPPORTED_UPLOAD_MIME_TYPES = ("image/png", "image/jpeg", "application/pdf")
+    EXIT_IP_CHECK_TTL_SECONDS = 60.0
 
     def __init__(
         self,
@@ -158,6 +159,7 @@ class BaseSheerIDVerifier:
         self._browser_ua = ""
         self.session_id = None
         self.exit_ip = None
+        self._last_exit_ip_check_ts = 0.0
         self.exit_country = None
         self.exit_org = None
         self.exit_asn = None
@@ -298,10 +300,55 @@ class BaseSheerIDVerifier:
         )
         browser.open()
 
-        # Preflight: confirm exit IP is US and not a hosting ASN.
         self._browser = browser
         try:
+            # Считываем профиль браузера до preflight, чтобы attempt_log и ua_consistency_hash получили реальный UA.
+            identity = browser.read_identity()
+            nonce = secrets.token_hex(16)
+            trace_id = hashlib.sha256(nonce.encode() + b"trace").hexdigest()[:32]
+            self.profile = BrowserProfile(
+                user_agent=identity["user_agent"],
+                accept_language=identity["accept_language"],
+                sec_ch_ua=identity["sec_ch_ua"],
+                sec_ch_ua_platform=identity["sec_ch_ua_platform"],
+                nonce=nonce,
+                trace_id=trace_id,
+            )
+            self._browser_ua = self.profile.user_agent
+            self._attempt_start_ua = self.profile.user_agent
+
+            # Подтверждаем, что выходной IP из США и не принадлежит хостингу.
             self.preflight()
+
+            # Прогреваем сессию на открытой странице верификации.
+            try:
+                browser.warm_up()
+            except Exception as exc:
+                logger.warning("Warm-up failed: %s", exc)
+            self.warmup_done = True
+
+            # Возвращаемся на offer URL, если прогрев или редирект увёл страницу на другой домен.
+            if hasattr(browser, "ensure_origin"):
+                browser.ensure_origin(url, fallback_url=url)
+            if self.verification_id is None:
+                try:
+                    extracted = browser.extract_verification_id()
+                except Exception:
+                    extracted = None
+                if extracted:
+                    self.verification_id = extracted
+                    if self._display_url is None:
+                        self._display_url = (
+                            f"{self.base_url}/verify/{self.program_id}/"
+                            f"?verificationId={extracted}"
+                        )
+                    browser.verification_id = extracted
+                    browser.url = self._display_url
+                if self.verification_id is None:
+                    raise RuntimeError("Could not extract verificationId from the page")
+
+            if hasattr(browser, "_refresh_cookies"):
+                browser._refresh_cookies()
         except Exception:
             self._browser = None
             try:
@@ -310,45 +357,8 @@ class BaseSheerIDVerifier:
                 pass
             raise
 
-        # Warm up the session before the offer URL.
-        try:
-            browser.warm_up()
-        except Exception as exc:
-            logger.warning("Warm-up failed: %s", exc)
-        self.warmup_done = True
-
-        # Navigate to the offer URL if warm-up left us elsewhere.
-        if self.verification_id is None:
-            try:
-                extracted = browser.extract_verification_id()
-            except Exception:
-                extracted = None
-            if extracted:
-                self.verification_id = extracted
-                if self._display_url is None:
-                    self._display_url = (
-                        f"{self.base_url}/verify/{self.program_id}/"
-                        f"?verificationId={extracted}"
-                    )
-            if self.verification_id is None:
-                # Abort if unknown after 10s.
-                raise RuntimeError("Could not extract verificationId from the page")
-
-        identity = browser.read_identity()
-        nonce = secrets.token_hex(16)
-        trace_id = hashlib.sha256(nonce.encode() + b"trace").hexdigest()[:32]
-        self.profile = BrowserProfile(
-            user_agent=identity["user_agent"],
-            accept_language=identity["accept_language"],
-            sec_ch_ua=identity["sec_ch_ua"],
-            sec_ch_ua_platform=identity["sec_ch_ua_platform"],
-            nonce=nonce,
-            trace_id=trace_id,
-        )
         self._browser = browser
         self._browser_required = True
-        self._browser_ua = self.profile.user_agent
-        self._attempt_start_ua = self.profile.user_agent
         try:
             self._http_client.cookies.clear()
             for cookie in browser.cookies:
@@ -495,9 +505,11 @@ class BaseSheerIDVerifier:
             "datacenter", "data center",
         )
         last_error = None
+        browser_open = getattr(self, "_browser", None) is not None
         for attempt in range(3):
-            # regenerate session id on retry
-            if attempt > 0:
+            # Меняем прокси-сессию на повторе только если Chromium ещё не запущен,
+            # иначе httpx и браузер разойдутся по разным выходным IP.
+            if attempt > 0 and not browser_open:
                 import uuid
 
                 self.session_id = uuid.uuid4().hex
@@ -513,6 +525,7 @@ class BaseSheerIDVerifier:
             is_hosting = any(k in org_l for k in hosting_keywords)
             if country == "US" and not is_hosting:
                 self.exit_ip = ip
+                self._last_exit_ip_check_ts = time.monotonic()
                 self.exit_country = country
                 self.exit_org = org
                 self.exit_asn = org
@@ -565,6 +578,9 @@ class BaseSheerIDVerifier:
                 }
                 return True
             last_error = f"country={country} org={org}"
+            if browser_open:
+                logger.warning("preflight failed with open browser (%s); aborting", last_error)
+                break
             logger.warning("preflight failed (%s); retrying", last_error)
         raise RuntimeError(f"preflight failed after 3 attempts: {last_error}")
 
@@ -680,9 +696,13 @@ class BaseSheerIDVerifier:
                 logger.warning("ipinfo (%s) via http failed: %s", provider, exc)
         return None
 
-    def check_exit_ip_stable(self) -> bool:
-        """Return False (and log) if the exit IP changed."""
+    def check_exit_ip_stable(self, force: bool = False) -> bool:
+        """Вернуть False, если выходной IP изменился; для частых запросов используется кеш по TTL."""
         if not getattr(self, "exit_ip", None):
+            return True
+        now = time.monotonic()
+        last_check = getattr(self, "_last_exit_ip_check_ts", 0.0) or 0.0
+        if not force and last_check and (now - last_check) < self.EXIT_IP_CHECK_TTL_SECONDS:
             return True
         info = self._fetch_ipinfo()
         if isinstance(info, dict):
@@ -692,6 +712,7 @@ class BaseSheerIDVerifier:
                     "exit IP changed: %s -> %s (aborting)", self.exit_ip, ip
                 )
                 return False
+            self._last_exit_ip_check_ts = time.monotonic()
         return True
 
     def _new_attempt(
@@ -733,6 +754,7 @@ class BaseSheerIDVerifier:
         import uuid
         self.session_id = uuid.uuid4().hex
         self.exit_ip = None
+        self._last_exit_ip_check_ts = 0.0
         self.creation_mode = "reused" if self.verification_id else "created"
 
         # Rotate the free proxy between attempts only.
@@ -2183,7 +2205,14 @@ class BaseSheerIDVerifier:
         use_network_retry: bool = True,
     ) -> Tuple[object, int]:
         """Perform the raw HTTP request and decode the JSON payload."""
-        if not self.check_exit_ip_stable():
+        step_name = ""
+        if "collectStudentPersonalInfo" in url:
+            step_name = "collectStudentPersonalInfo"
+        elif "emailLoop" in url:
+            step_name = "emailLoop"
+        if not self.check_exit_ip_stable(
+            force=(method.upper() == "POST" and bool(step_name))
+        ):
             raise RuntimeError("exit IP changed; aborting")
         if getattr(self, "_attempt_start_ua", "") and getattr(self, "profile", None) is not None:
             if self.profile.user_agent != self._attempt_start_ua:
@@ -2199,11 +2228,6 @@ class BaseSheerIDVerifier:
                     start_ua,
                     self.profile.user_agent,
                 )
-        step_name = ""
-        if "collectStudentPersonalInfo" in url:
-            step_name = "collectStudentPersonalInfo"
-        elif "emailLoop" in url:
-            step_name = "emailLoop"
         if (
             method.upper() == "POST"
             and step_name
@@ -2223,6 +2247,8 @@ class BaseSheerIDVerifier:
             and step_name
         ):
             if "collectStudentPersonalInfo" in url and self.captcha_token:
+                if hasattr(self._browser, "ensure_origin"):
+                    self._browser.ensure_origin(url)
                 self._browser.inject_captcha_token(self.captcha_token)
             before = time.perf_counter()
             data, status = self._browser.post_json(url, body)

@@ -414,5 +414,114 @@ class EmailLinkTests(unittest.TestCase):
         self.assertEqual(result["currentStep"], "docUpload")
 
 
+class BrowserLifecycleAndPreflightTests(unittest.TestCase):
+    """Проверка жизненного цикла браузера, preflight и кеширования проверки IP."""
+
+    def test_preflight_does_not_rotate_proxy_when_browser_is_open(self):
+        verifier = BaseSheerIDVerifier(
+            verification_id="abc",
+            program_id="prog",
+            proxy="http://user-test:pass@gate.decodo.com:7000",
+        )
+        self.addCleanup(verifier.close)
+        verifier._browser = types.SimpleNamespace(viewport={"width": 1440, "height": 900})
+        initial_session = verifier.session_id
+        initial_proxy = verifier.proxy
+        calls = []
+
+        def fake_ipinfo():
+            calls.append(1)
+            return {"ip": "1.2.3.4", "country": "DE", "org": "AS12345 Example", "timezone": "Europe/Berlin"}
+
+        verifier._fetch_ipinfo = fake_ipinfo
+
+        with self.assertRaises(RuntimeError):
+            verifier.preflight()
+
+        self.assertEqual(verifier.session_id, initial_session)
+        self.assertEqual(verifier.proxy, initial_proxy)
+        self.assertEqual(len(calls), 1)
+
+    def test_open_browser_populates_real_ua_before_preflight_and_closes_on_missing_id(self):
+        from unittest.mock import patch
+
+        closed = []
+
+        class FakeBrowser:
+            def __init__(self, vid, url, **kwargs):
+                self.verification_id = vid
+                self.url = url
+                self.viewport = {"width": 1440, "height": 900}
+                self.timezone_id = "America/New_York"
+                self.cookies = []
+
+            def open(self):
+                return self
+
+            def read_identity(self):
+                return {
+                    "user_agent": "Mozilla/5.0 Chrome/136.0.0.0",
+                    "accept_language": "en-US,en",
+                    "sec_ch_ua": '"Google Chrome";v="136"',
+                    "sec_ch_ua_platform": '"Windows"',
+                }
+
+            def warm_up(self):
+                pass
+
+            def ensure_origin(self, target_url, fallback_url=None):
+                return True
+
+            def extract_verification_id(self):
+                return None
+
+            def _refresh_cookies(self):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        verifier = BaseSheerIDVerifier(verification_id=None, program_id="prog")
+        self.addCleanup(verifier.close)
+        verifier._fetch_ipinfo = lambda: {
+            "ip": "8.8.4.4",
+            "country": "US",
+            "org": "AS7922 Comcast Cable",
+            "timezone": "America/New_York",
+        }
+
+        with patch("utils.sheerid_browser.open_ctx", side_effect=FakeBrowser):
+            with self.assertRaises(RuntimeError):
+                verifier.open_browser(headless=True)
+
+        # Браузер должен закрыться при ошибке извлечения verificationId,
+        # а attempt_log должен успеть записать реальный UA до падения.
+        self.assertEqual(closed, [True])
+        self.assertIsNone(verifier._browser)
+        self.assertEqual(verifier.attempt_log.get("ua"), "Mozilla/5.0 Chrome/136.0.0.0")
+        self.assertNotEqual(verifier.ua_consistency_hash, "e3b0c44298fc1c14")
+
+    def test_check_exit_ip_stable_uses_ttl_and_respects_force(self):
+        verifier = BaseSheerIDVerifier(verification_id="abc")
+        self.addCleanup(verifier.close)
+        verifier.exit_ip = "203.0.113.10"
+        calls = []
+
+        def fake_ipinfo():
+            calls.append(1)
+            return {"ip": "203.0.113.10", "country": "US", "org": "AS7922 Comcast"}
+
+        verifier._fetch_ipinfo = fake_ipinfo
+
+        # Первый вызов идёт в сеть, повторный в пределах TTL берётся из кеша.
+        self.assertTrue(verifier.check_exit_ip_stable())
+        self.assertTrue(verifier.check_exit_ip_stable())
+        self.assertEqual(len(calls), 1)
+
+        # force=True принудительно проверяет IP.
+        self.assertTrue(verifier.check_exit_ip_stable(force=True))
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

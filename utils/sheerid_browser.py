@@ -14,7 +14,7 @@ import random
 import re
 import time
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +92,21 @@ def human_pause(a, b):
         lo, hi = hi, lo
     mid = (lo + hi) / 2.0
     time.sleep(random.triangular(lo, hi, mid))
+
+
+def _url_origin(url: Optional[str]) -> str:
+    """Вернуть origin URL в формате ``scheme://netloc`` или пустую строку."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(str(url).strip())
+    except Exception:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    netloc = (parts.netloc or "").lower()
+    if scheme not in ("http", "https") or not netloc:
+        return ""
+    return f"{scheme}://{netloc}"
 
 
 def playwright_proxy(proxy: str) -> Optional[Dict[str, str]]:
@@ -265,6 +280,24 @@ class SheerIDBrowser:
         self.creation_mode = "reused" if "verificationId" in (url or "") else "created"
 
     def open(self) -> "SheerIDBrowser":
+        # Playwright Sync API не может стартовать при активном или привязанном event loop потока.
+        try:
+            import asyncio
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                from utils.playwright_sync import clear_thread_event_loop
+
+                clear_thread_event_loop()
+            else:
+                raise BrowserUnavailable(
+                    "Playwright Sync API cannot start inside a running asyncio event loop"
+                )
+        except BrowserUnavailable:
+            raise
+        except Exception:
+            pass
         try:
             from playwright.sync_api import sync_playwright
         except Exception as exc:
@@ -388,16 +421,22 @@ class SheerIDBrowser:
 
     def _log_navigation(self, frame) -> None:
         try:
+            main_frame = getattr(self.page, "main_frame", None)
+            is_main = (
+                frame == main_frame
+                if main_frame is not None
+                else getattr(frame, "parent_frame", None) is None
+            )
+            # Подфреймы (iframe) не должны перезаписывать URL основной страницы.
+            if not is_main:
+                return
             url = frame.url
         except Exception:
             return
         if not url or url == self._last_url:
             return
         self._last_url = url
-        if frame == getattr(self.page, "main_frame", None) or getattr(
-            frame, "parent_frame", None
-        ) is None:
-            logger.info("Browser URL changed: %s", url)
+        logger.info("Browser URL changed: %s", url)
 
     def goto(self, url: str, timeout_ms: int = 90000) -> str:
         """Open ``url`` in the open page, like a click in the email.
@@ -421,19 +460,83 @@ class SheerIDBrowser:
         logger.info("Browser URL after opening the link: %s", self.page.url)
         return self.page.url
 
-    def warm_up(self) -> None:
-        """Warm up the session: visit services.sheerid.com before the offer URL."""
-        if self.page is None:
+    def _refresh_cookies(self) -> None:
+        if self._context is None:
             return
         try:
-            self.page.goto("https://services.sheerid.com", wait_until="networkidle", timeout=60000)
+            self.cookies = self._context.cookies()
         except Exception:
+            pass
+
+    def ensure_origin(
+        self,
+        target_url: str,
+        fallback_url: Optional[str] = None,
+        timeout_ms: int = 90000,
+    ) -> bool:
+        """Убедиться, что открытая страница находится на том же origin, что и target_url."""
+        if self.page is None:
+            return False
+        target_origin = _url_origin(target_url)
+        if not target_origin:
+            return True
+        current_url = getattr(self.page, "url", "") or ""
+        if _url_origin(current_url) == target_origin:
+            return True
+
+        # Выбираем безопасный URL на целевом origin, чтобы не попасть на корень с редиректом на логин.
+        if fallback_url and _url_origin(fallback_url) == target_origin:
+            return_url = fallback_url
+        elif self.url and _url_origin(self.url) == target_origin:
+            return_url = self.url
+        elif self.verification_id and self.verification_id != "pending":
+            return_url = f"{target_origin}/verify/?verificationId={self.verification_id}"
+        else:
+            return_url = f"{target_origin}/"
+
+        logger.warning(
+            "Страница браузера оказалась на другом домене (%s); возврат на %s для origin %s",
+            current_url or "empty",
+            return_url,
+            target_origin,
+        )
+        try:
+            self.page.goto(
+                return_url, wait_until="domcontentloaded", timeout=timeout_ms
+            )
+        except Exception as exc:
+            if "ERR_HTTP_RESPONSE_CODE_FAILURE" not in str(exc):
+                logger.warning(
+                    "Не удалось вернуть страницу на %s: %s", return_url, exc
+                )
+                return False
             try:
-                self.page.goto("https://services.sheerid.com", wait_until="domcontentloaded", timeout=60000)
-            except Exception as exc:
-                logger.warning("Warm-up navigation failed: %s", exc)
-                return
-        # accept cookies if shown
+                self.page.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+        self._wait_for_url_stable(timeout_ms=5000)
+        self._refresh_cookies()
+        after_url = getattr(self.page, "url", "") or ""
+        self._last_url = after_url
+        if _url_origin(after_url) != target_origin:
+            logger.warning(
+                "После возврата на %s страница снова оказалась на чужом домене (%s)",
+                return_url,
+                after_url or "empty",
+            )
+            return False
+        logger.info("Страница браузера возвращена на целевой origin: %s", after_url)
+        return True
+
+    def warm_up(self) -> None:
+        """Прогреть текущую страницу верификации без ухода на корневой домен."""
+        if self.page is None:
+            return
+        # Нельзя переходить на голый https://services.sheerid.com — он редиректит
+        # на https://my.sheerid.com/ -> https://auth.sheerid.com/u/login/identifier.
+        if not self.ensure_origin(self.url, fallback_url=self.url, timeout_ms=60000):
+            logger.warning("Прогрев пропущен: страница не на домене %s", self.url)
+            return
         try:
             for selector in ("button:has-text('Accept')", "button:has-text('Accept all')", "#onetrust-accept-btn-handler"):
                 loc = self.page.locator(selector)
@@ -442,7 +545,6 @@ class SheerIDBrowser:
                     break
         except Exception:
             pass
-        # scroll
         try:
             self.page.mouse.wheel(0, random.randint(200, 600))
             time.sleep(random.uniform(0.2, 0.6))
@@ -450,6 +552,9 @@ class SheerIDBrowser:
         except Exception:
             pass
         time.sleep(random.uniform(4.0, 8.0))
+        # Если скрипт или клик на странице увёл её на другой домен, возвращаем обратно.
+        self.ensure_origin(self.url, fallback_url=self.url, timeout_ms=60000)
+        self._refresh_cookies()
 
     def inject_captcha_token(self, token: str) -> None:
         """Write the solved Turnstile token into the page field.
@@ -540,13 +645,16 @@ class SheerIDBrowser:
                 f'"Not.A/Brand";v="99", "Chromium";v="{ver}", '
                 f'"Google Chrome";v="{ver}"'
             )
-        platform = info.get("platform") or "Windows"
-        # Normalize sec-ch-ua-platform to a quoted OS string.
-        platform_str = "Windows"
-        if "Mac" in (user_agent or ""):
+        platform = (info.get("platform") or "").strip()
+        # Приоритет у navigator.userAgentData.platform, чтобы sec-ch-ua-platform совпадал со страницей.
+        if platform:
+            platform_str = platform
+        elif "Mac" in (user_agent or ""):
             platform_str = "macOS"
         elif "Linux" in (user_agent or ""):
             platform_str = "Linux"
+        else:
+            platform_str = "Windows"
         return {
             "user_agent": user_agent,
             "accept_language": language,
@@ -555,16 +663,24 @@ class SheerIDBrowser:
             "brands_empty": brands_empty,
         }
 
-    def _browser_headers(self) -> Dict[str, str]:
-        """Read the headers the page itself reports (UA, hints, language)."""
+    def _browser_headers(self, target_url: Optional[str] = None) -> Dict[str, str]:
+        """Сформировать заголовки браузера с корректными origin и referer для target_url."""
         identity = self.read_identity()
+        target_origin = _url_origin(target_url) or _url_origin(self.url) or "https://services.sheerid.com"
+        page_url = self.page.url if self.page is not None else ""
+        if page_url and _url_origin(page_url) == target_origin:
+            referer = page_url
+        elif self.url and _url_origin(self.url) == target_origin:
+            referer = self.url
+        else:
+            referer = f"{target_origin}/"
         headers = {
             "content-type": "application/json",
             "accept": "application/json, text/plain, */*",
             "accept-language": identity["accept_language"],
             "user-agent": identity["user_agent"],
-            "origin": "https://services.sheerid.com",
-            "referer": self.page.url if self.page is not None else self.url,
+            "origin": target_origin,
+            "referer": referer,
             "sec-ch-ua": identity["sec_ch_ua"],
             "sec-ch-ua-platform": identity["sec_ch_ua_platform"],
             "sec-ch-ua-mobile": "?0",
@@ -614,13 +730,16 @@ class SheerIDBrowser:
         if self.page is None:
             raise BrowserUnavailable("Browser page is not open")
         payload = json.dumps(body if isinstance(body, dict) else {})
+        on_target_origin = self.ensure_origin(url, timeout_ms=timeout_ms)
         before = self.page.url
         target = url.split("?")[0]
         sent: Dict[str, str] = {}
+        used_fallback = False
 
         def remember(request) -> None:
             try:
-                if request.url.split("?")[0] == target:
+                method = (getattr(request, "method", "POST") or "POST").upper()
+                if method == "POST" and request.url.split("?")[0] == target:
                     try:
                         headers = request.all_headers()
                     except Exception:
@@ -632,16 +751,35 @@ class SheerIDBrowser:
 
         self.page.on("request", remember)
         try:
-            try:
-                status, text = self._fetch_in_page(url, payload, timeout_ms)
-            except Exception as exc:
+            if on_target_origin:
+                try:
+                    status, text = self._fetch_in_page(url, payload, timeout_ms)
+                except Exception as exc:
+                    sent.clear()
+                    used_fallback = True
+                    logger.warning(
+                        "In-page POST завершился ошибкой (%s) на странице %s; откат на page.request",
+                        exc,
+                        self.page.url,
+                    )
+                    response = self.page.request.post(
+                        url,
+                        data=payload,
+                        headers=self._browser_headers(url),
+                        timeout=timeout_ms,
+                    )
+                    status = int(response.status)
+                    text = response.text()
+            else:
+                used_fallback = True
                 logger.warning(
-                    "In-page POST failed (%s); retrying with page.request", exc
+                    "In-page POST пропущен: страница находится на чужом домене (%s); отправка через page.request",
+                    self.page.url,
                 )
                 response = self.page.request.post(
                     url,
                     data=payload,
-                    headers=self._browser_headers(),
+                    headers=self._browser_headers(url),
                     timeout=timeout_ms,
                 )
                 status = int(response.status)
@@ -658,7 +796,22 @@ class SheerIDBrowser:
             data = json.loads(text) if text else {}
         except Exception:
             data = text
-        if sent:
+        if used_fallback:
+            context_cookies = 0
+            if self._context is not None:
+                try:
+                    context_cookies = len(self._context.cookies([url]))
+                except Exception:
+                    try:
+                        context_cookies = len(self._context.cookies())
+                    except Exception:
+                        context_cookies = 0
+            logger.info(
+                "Browser POST %s отправлен через fallback page.request (context_cookies=%d)",
+                url.rsplit("/", 1)[-1],
+                context_cookies,
+            )
+        elif sent:
             logger.info(
                 "Browser POST %s sent: sec-ch-ua=%s sec-ch-ua-platform=%s "
                 "user-agent=%s cookie=%s",

@@ -4,7 +4,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
-from xhtml2pdf import pisa
+from utils.playwright_sync import run_blocking
 
 
 def _render_template(first_name: str, last_name: str) -> str:
@@ -35,6 +35,13 @@ def _render_template(first_name: str, last_name: str) -> str:
 
 def generate_teacher_pdf(first_name: str, last_name: str) -> bytes:
     """Generate teacher proof PDF bytes."""
+    try:
+        from xhtml2pdf import pisa
+    except ImportError as exc:
+        raise RuntimeError(
+            "xhtml2pdf is required to generate teacher PDF: run `pip install xhtml2pdf`"
+        ) from exc
+
     html = _render_template(first_name, last_name)
 
     output = BytesIO()
@@ -58,18 +65,28 @@ def generate_teacher_png(first_name: str, last_name: str) -> bytes:
 
     html = _render_template(first_name, last_name)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            page = browser.new_page(viewport={"width": 1200, "height": 1000})
-            page.set_content(html, wait_until="load")
-            page.wait_for_timeout(500)
-            card = page.locator(".browser-mockup")
-            png_bytes = card.screenshot(type="png")
-        finally:
-            browser.close()
+    def render() -> bytes:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            page = None
+            try:
+                page = browser.new_page(viewport={"width": 1200, "height": 1000})
+                page.set_content(html, wait_until="load")
+                page.wait_for_timeout(500)
+                card = page.locator(".browser-mockup")
+                return card.screenshot(type="png")
+            finally:
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+                browser.close()
 
-    return png_bytes
+    return run_blocking(render)
 
 
 # Backward-compatible alias: defaults to PDF

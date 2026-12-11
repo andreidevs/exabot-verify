@@ -83,6 +83,14 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             browser.close()
             raise Exception("Verification creation failed: no verificationId in page")
         self.verification_id = vid
+        browser.verification_id = vid
+        if self.program_id:
+            self._display_url = (
+                f"{self.base_url}/verify/{self.program_id}/?verificationId={vid}"
+            )
+            browser.url = self._display_url
+        elif getattr(browser, "page", None) is not None and getattr(browser.page, "url", ""):
+            browser.url = browser.page.url
         self._browser = browser
         self._browser_required = True
         self._browser_ua = browser.user_agent
@@ -101,6 +109,8 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             nonce=nonce,
             trace_id=trace_id,
         )
+        self._browser_ua = self.profile.user_agent
+        self._attempt_start_ua = self.profile.user_agent
         logger.info("Obtained verificationId: %s", self.verification_id)
         return self.verification_id
 
