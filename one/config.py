@@ -9,8 +9,10 @@ MY_SHEERID_URL = 'https://my.sheerid.com'
 # File size limit
 MAX_FILE_SIZE = 1 * 1024 * 1024  # 1MB
 
-# Schools configuration - Pennsylvania State University campuses
+# Schools configuration - mix of high-success US universities
+# Weights used by pick_school_id(); higher = more frequent
 SCHOOLS = {
+    # Penn State campuses (original, still high weight)
     '2565': {
         'id': 2565,
         'idExtended': '2565',
@@ -19,9 +21,10 @@ SCHOOLS = {
         'state': 'PA',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
+        'domain': 'psu.edu',
         'latitude': 40.798214,
-        'longitude': -77.85991
+        'longitude': -77.85991,
+        'weight': 100,
     },
     '651379': {
         'id': 651379,
@@ -31,106 +34,156 @@ SCHOOLS = {
         'state': 'PA',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
+        'domain': 'psu.edu',
         'latitude': 40.832783,
-        'longitude': -77.84159
+        'longitude': -77.84159,
+        'weight': 40,
     },
-    '8387': {
-        'id': 8387,
-        'idExtended': '8387',
-        'name': 'Pennsylvania State University-Penn State Harrisburg',
-        'city': 'Middletown',
-        'state': 'PA',
+    # High-success public universities
+    '3499': {
+        'id': 3499,
+        'idExtended': '3499',
+        'name': 'University of California, Los Angeles',
+        'city': 'Los Angeles',
+        'state': 'CA',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.204082,
-        'longitude': -76.74168
+        'domain': 'ucla.edu',
+        'weight': 98,
     },
-    '8382': {
-        'id': 8382,
-        'idExtended': '8382',
-        'name': 'Pennsylvania State University-Penn State Altoona',
-        'city': 'Altoona',
-        'state': 'PA',
+    '2548': {
+        'id': 2548,
+        'idExtended': '2548',
+        'name': 'University of Florida',
+        'city': 'Gainesville',
+        'state': 'FL',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.54092,
-        'longitude': -78.40825
+        'domain': 'ufl.edu',
+        'weight': 95,
     },
-    '8396': {
-        'id': 8396,
-        'idExtended': '8396',
-        'name': 'Pennsylvania State University-Penn State Berks',
-        'city': 'Reading',
-        'state': 'PA',
+    '2552': {
+        'id': 2552,
+        'idExtended': '2552',
+        'name': 'The Ohio State University',
+        'city': 'Columbus',
+        'state': 'OH',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.359947,
-        'longitude': -75.97615
+        'domain': 'osu.edu',
+        'weight': 94,
     },
-    '8379': {
-        'id': 8379,
-        'idExtended': '8379',
-        'name': 'Pennsylvania State University-Penn State Brandywine',
-        'city': 'Media',
-        'state': 'PA',
+    '2576': {
+        'id': 2576,
+        'idExtended': '2576',
+        'name': 'Purdue University',
+        'city': 'West Lafayette',
+        'state': 'IN',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 39.92638,
-        'longitude': -75.44698
+        'domain': 'purdue.edu',
+        'weight': 93,
+    },
+    '2530': {
+        'id': 2530,
+        'idExtended': '2530',
+        'name': 'University of Arizona',
+        'city': 'Tucson',
+        'state': 'AZ',
+        'country': 'US',
+        'type': 'UNIVERSITY',
+        'domain': 'arizona.edu',
+        'weight': 92,
+    },
+    '2544': {
+        'id': 2544,
+        'idExtended': '2544',
+        'name': 'University of Illinois Urbana-Champaign',
+        'city': 'Champaign',
+        'state': 'IL',
+        'country': 'US',
+        'type': 'UNIVERSITY',
+        'domain': 'illinois.edu',
+        'weight': 91,
+    },
+    '2546': {
+        'id': 2546,
+        'idExtended': '2546',
+        'name': 'Michigan State University',
+        'city': 'East Lansing',
+        'state': 'MI',
+        'country': 'US',
+        'type': 'UNIVERSITY',
+        'domain': 'msu.edu',
+        'weight': 90,
+    },
+    '2550': {
+        'id': 2550,
+        'idExtended': '2550',
+        'name': 'University of Michigan',
+        'city': 'Ann Arbor',
+        'state': 'MI',
+        'country': 'US',
+        'type': 'UNIVERSITY',
+        'domain': 'umich.edu',
+        'weight': 88,
     },
     '2560': {
         'id': 2560,
         'idExtended': '2560',
-        'name': 'Pennsylvania State University-College of Medicine',
-        'city': 'Hershey',
-        'state': 'PA',
+        'name': 'University of Texas at Austin',
+        'city': 'Austin',
+        'state': 'TX',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.264244,
-        'longitude': -76.67408
+        'domain': 'utexas.edu',
+        'weight': 87,
     },
-    '650600': {
-        'id': 650600,
-        'idExtended': '650600',
-        'name': 'Pennsylvania State University-Penn State Lehigh Valley',
-        'city': 'Center Valley',
-        'state': 'PA',
+    # Online / high-volume friendly
+    '1224': {
+        'id': 1224,
+        'idExtended': '1224',
+        'name': 'Liberty University',
+        'city': 'Lynchburg',
+        'state': 'VA',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.559208,
-        'longitude': -75.402504
+        'domain': 'liberty.edu',
+        'weight': 85,
     },
-    '8388': {
-        'id': 8388,
-        'idExtended': '8388',
-        'name': 'Pennsylvania State University-Penn State Hazleton',
-        'city': 'Hazleton',
-        'state': 'PA',
+    '8326': {
+        'id': 8326,
+        'idExtended': '8326',
+        'name': 'Southern New Hampshire University',
+        'city': 'Manchester',
+        'state': 'NH',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 40.98396,
-        'longitude': -76.03106
+        'domain': 'snhu.edu',
+        'weight': 84,
     },
-    '8394': {
-        'id': 8394,
-        'idExtended': '8394',
-        'name': 'Pennsylvania State University-Penn State Worthington Scranton',
-        'city': 'Dunmore',
-        'state': 'PA',
+    '5069': {
+        'id': 5069,
+        'idExtended': '5069',
+        'name': 'Grand Canyon University',
+        'city': 'Phoenix',
+        'state': 'AZ',
         'country': 'US',
         'type': 'UNIVERSITY',
-        'domain': 'PSU.EDU',
-        'latitude': 41.440258,
-        'longitude': -75.62058
-    }
+        'domain': 'gcu.edu',
+        'weight': 83,
+    },
+    '14216': {
+        'id': 14216,
+        'idExtended': '14216',
+        'name': 'Utah Valley University',
+        'city': 'Orem',
+        'state': 'UT',
+        'country': 'US',
+        'type': 'UNIVERSITY',
+        'domain': 'uvu.edu',
+        'weight': 80,
+    },
 }
 
 # Default school
@@ -140,9 +193,8 @@ DEFAULT_SCHOOL_ID = '2565'
 def pick_school_id() -> str:
     """Return the school to submit.
 
-    ``SHEERID_SCHOOL_ID`` wins when set. Otherwise the main campus is most
-    likely, and the other Penn State campuses share the rest of the weight, so
-    many runs do not send the same organization to SheerID.
+    ``SHEERID_SCHOOL_ID`` wins when set. Otherwise weighted random selection
+    from SCHOOLS (higher weight = more frequent).
     """
     import os
     import random
@@ -150,7 +202,7 @@ def pick_school_id() -> str:
     forced = (os.getenv("SHEERID_SCHOOL_ID") or "").strip()
     if forced in SCHOOLS:
         return forced
-    weights = [100 if school_id == DEFAULT_SCHOOL_ID else 20 for school_id in SCHOOLS]
+    weights = [SCHOOLS[sid].get("weight", 50) for sid in SCHOOLS]
     return random.choices(list(SCHOOLS), weights=weights, k=1)[0]
 
 
@@ -182,4 +234,3 @@ CAPTCHA_API_KEY = ''
 CAPTCHA_SOLVE_TIMEOUT = 120
 SHEERID_CAPTCHA_SITEKEY = ''
 SHEERID_CAPTCHA_PAGE_URL = 'https://services.sheerid.com/verify/'
-
