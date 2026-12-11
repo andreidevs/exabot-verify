@@ -117,7 +117,13 @@ class _TokenMaskingFilter(logging.Filter):
         return self._PATTERN.sub("bot***:***", text)
 
 
-logging.getLogger().addFilter(_TokenMaskingFilter())
+_token_filter = _TokenMaskingFilter()
+_root_logger = logging.getLogger()
+_root_logger.addFilter(_token_filter)
+for _handler in _root_logger.handlers:
+    _handler.addFilter(_token_filter)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 

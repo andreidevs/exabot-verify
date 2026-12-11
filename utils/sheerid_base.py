@@ -250,30 +250,40 @@ class BaseSheerIDVerifier:
         # Pre-flight IP check before opening Chromium, so a bad exit IP
         # never reaches the offer URL.
         try:
-            self.session_id = getattr(self, "session_id", None) or __import__("uuid").uuid4().hex
-            self._apply_session_proxy()
-            pre = self._fetch_ipinfo()
-            if isinstance(pre, dict):
+            hosting_keywords = (
+                "amazon", "google", "microsoft", "digitalocean", "linode",
+                "ovh", "hetzner", "cloudflare", "azure", "aws", "hosting",
+                "datacenter", "data center",
+            )
+            last_pre_error = None
+            pre_ok = False
+            for pre_attempt in range(3):
+                if pre_attempt > 0 or not getattr(self, "session_id", None):
+                    self.session_id = uuid.uuid4().hex
+                self._apply_session_proxy()
+                pre = self._fetch_ipinfo()
+                if not isinstance(pre, dict):
+                    last_pre_error = "no ipinfo response"
+                    continue
                 _country = str(pre.get("country") or "")
                 _org = str(pre.get("org") or "").lower()
-                _hosting = any(
-                    k in _org
-                    for k in (
-                        "amazon", "google", "microsoft", "digitalocean",
-                        "linode", "ovh", "hetzner", "cloudflare", "azure",
-                        "aws", "hosting", "datacenter", "data center",
-                    )
+                _hosting = any(k in _org for k in hosting_keywords)
+                if _country == "US" and not _hosting:
+                    if not getattr(self, "timezone", None):
+                        self.timezone = sheerid_browser.timezone_for_region(
+                            pre.get("timezone") or ""
+                        )
+                    pre_ok = True
+                    break
+                last_pre_error = f"country={_country} org={pre.get('org')}"
+                logger.warning(
+                    "Pre-open IP check failed (%s); retrying with new session",
+                    last_pre_error,
                 )
-                if not (_country == "US" and not _hosting):
-                    raise RuntimeError(
-                        f"preflight failed before browser: country={_country} org={pre.get('org')}"
-                    )
-                if not getattr(self, "timezone", None):
-                    from . import sheerid_browser
-
-                    self.timezone = sheerid_browser.timezone_for_region(
-                        pre.get("timezone") or ""
-                    )
+            if not pre_ok and last_pre_error and last_pre_error != "no ipinfo response":
+                raise RuntimeError(
+                    f"preflight failed before browser: {last_pre_error}"
+                )
         except RuntimeError:
             raise
         except Exception as exc:
@@ -391,6 +401,8 @@ class BaseSheerIDVerifier:
             return
         # Bright Data style: append session + geo to the username.
         if "brd.superproxy.io" in base or "brd-customer" in base:
+            import re as _re
+
             if "://" in base:
                 scheme, rest = base.split("://", 1)
             else:
@@ -403,7 +415,13 @@ class BaseSheerIDVerifier:
                     username, password = auth.split(":", 1)
                 else:
                     username, password = auth, ""
-                if "-session-" not in username:
+                if "-session-" in username:
+                    username = _re.sub(
+                        r"-session-[A-Za-z0-9_]+",
+                        f"-session-{self.session_id}",
+                        username,
+                    )
+                else:
                     username = f"{username}-session-{self.session_id}"
                 if "-country-" not in username:
                     username = f"{username}-country-us"
@@ -412,7 +430,57 @@ class BaseSheerIDVerifier:
                     username = f"{username}-state-ny"
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
+        # Decodo (Smartproxy) gate endpoint: user-<name>-country-us-session-<id>-sessionduration-10.
+        elif "gate.decodo.com" in base:
+            import re as _re
+
+            if "://" in base:
+                scheme, rest = base.split("://", 1)
+            else:
+                scheme, rest = "http", base
+            if "@" in rest:
+                auth, host = rest.rsplit("@", 1)
+                if ":" in auth:
+                    username, password = auth.split(":", 1)
+                else:
+                    username, password = auth, ""
+                session_token = self.session_id[:16]
+                if not username.startswith("user-"):
+                    username = f"user-{username}"
+                if "-country-" not in username:
+                    username = f"{username}-country-us"
+                if "-session-" in username:
+                    username = _re.sub(
+                        r"-session-[A-Za-z0-9_]+",
+                        f"-session-{session_token}",
+                        username,
+                    )
+                else:
+                    username = f"{username}-session-{session_token}"
+                if "-sessionduration-" not in username:
+                    username = f"{username}-sessionduration-10"
+                auth = f"{username}:{password}" if password else username
+                base = f"{scheme}://{auth}@{host}"
         self.proxy = base
+        if (
+            getattr(self, "_http_client", None) is not None
+            and getattr(self, "_http_client_proxy", None) != self.proxy
+        ):
+            self._rebuild_http_client()
+
+    def _rebuild_http_client(self) -> None:
+        """Recreate the httpx client so it uses the updated self.proxy."""
+        if getattr(self, "_http_client", None) is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+        client_kwargs = {"timeout": getattr(self, "_client_timeout", 30.0)}
+        if self.proxy:
+            client_kwargs["proxy"] = self.proxy
+        self._http_client = httpx.Client(**client_kwargs)
+        self._http_client_proxy = self.proxy
+        self._closed = False
 
     def preflight(self) -> bool:
         """Confirm the exit IP is US and not a hosting/cloud ASN.
@@ -501,28 +569,116 @@ class BaseSheerIDVerifier:
         raise RuntimeError(f"preflight failed after 3 attempts: {last_error}")
 
     def _fetch_ipinfo(self) -> Optional[dict]:
-        # Try browser context first.
-        browser = getattr(self, "_browser", None)
-        for attr in ("_context", "context"):
-            ctx = getattr(browser, attr, None) if browser is not None else None
-            if ctx is not None and getattr(ctx, "request", None) is not None:
-                try:
-                    resp = ctx.request.get("https://ipinfo.io/json")
+        import json as _j
+
+        ipinfo_token = (os.getenv("IPINFO_TOKEN") or "").strip()
+        ipinfo_url = (
+            f"https://ipinfo.io/json?token={ipinfo_token}"
+            if ipinfo_token
+            else "https://ipinfo.io/json"
+        )
+        providers = (
+            ("ipinfo", ipinfo_url),
+            ("ipwhois", "https://ipwho.is/"),
+            (
+                "ipapi",
+                "http://ip-api.com/json/?fields=status,countryCode,org,isp,as,timezone,query",
+            ),
+        )
+
+        def _normalize(provider: str, data: dict) -> Optional[dict]:
+            if not isinstance(data, dict):
+                return None
+            if provider == "ipinfo":
+                if data.get("error") or not data.get("country"):
+                    return None
+                return {
+                    "ip": str(data.get("ip") or ""),
+                    "country": str(data.get("country") or ""),
+                    "org": str(data.get("org") or ""),
+                    "timezone": str(data.get("timezone") or ""),
+                }
+            if provider == "ipwhois":
+                if data.get("success") is not True or not data.get("country_code"):
+                    return None
+                conn = data.get("connection") or {}
+                asn = conn.get("asn")
+                org = conn.get("org") or conn.get("isp") or ""
+                org_str = f"AS{asn} {org}".strip() if asn else str(org)
+                tz_obj = data.get("timezone")
+                tz_str = (
+                    tz_obj.get("id", "")
+                    if isinstance(tz_obj, dict)
+                    else str(tz_obj or "")
+                )
+                return {
+                    "ip": str(data.get("ip") or ""),
+                    "country": str(data.get("country_code") or ""),
+                    "org": org_str,
+                    "timezone": tz_str,
+                }
+            if provider == "ipapi":
+                if data.get("status") != "success" or not data.get("countryCode"):
+                    return None
+                org_str = str(
+                    data.get("as") or data.get("org") or data.get("isp") or ""
+                )
+                return {
+                    "ip": str(data.get("query") or ""),
+                    "country": str(data.get("countryCode") or ""),
+                    "org": org_str,
+                    "timezone": str(data.get("timezone") or ""),
+                }
+            return None
+
+        def _fetch_via_browser(url: str) -> Optional[dict]:
+            browser = getattr(self, "_browser", None)
+            for attr in ("_context", "context"):
+                ctx = getattr(browser, attr, None) if browser is not None else None
+                if ctx is not None and getattr(ctx, "request", None) is not None:
+                    resp = ctx.request.get(url, timeout=15000)
+                    status = getattr(resp, "status", 200)
+                    if status != 200:
+                        logger.warning(
+                            "ipinfo via browser returned status %s for %s",
+                            status,
+                            url.split("?")[0],
+                        )
+                        return None
                     try:
                         return resp.json()
                     except Exception:
-                        import json as _j
-
                         return _j.loads(resp.text())
-                except Exception as exc:
-                    logger.warning("ipinfo via browser failed: %s", exc)
-        # Fallback to http client.
-        try:
-            resp = self.http_client.get("https://ipinfo.io/json", timeout=15.0)
-            return resp.json()
-        except Exception as exc:
-            logger.warning("ipinfo via http failed: %s", exc)
             return None
+
+        for provider, url in providers:
+            # Try browser context first when open.
+            if getattr(self, "_browser", None) is not None:
+                try:
+                    raw = _fetch_via_browser(url)
+                    normalized = _normalize(provider, raw)
+                    if normalized is not None:
+                        return normalized
+                except Exception as exc:
+                    logger.warning(
+                        "ipinfo (%s) via browser failed: %s", provider, exc
+                    )
+            # Fallback to http client.
+            try:
+                resp = self.http_client.get(url, timeout=15.0)
+                if resp.status_code != 200:
+                    logger.warning(
+                        "ipinfo (%s) via http returned status %s",
+                        provider,
+                        resp.status_code,
+                    )
+                    continue
+                normalized = _normalize(provider, resp.json())
+                if normalized is not None:
+                    return normalized
+            except Exception as exc:
+                logger.warning("ipinfo (%s) via http failed: %s", provider, exc)
+        return None
 
     def check_exit_ip_stable(self) -> bool:
         """Return False (and log) if the exit IP changed."""
@@ -599,6 +755,7 @@ class BaseSheerIDVerifier:
                 "SheerID HTTP proxy enabled (%s)", self._mask_proxy(self.proxy)
             )
         self._http_client = httpx.Client(**client_kwargs)
+        self._http_client_proxy = self.proxy
         self._closed = False
         import secrets
 

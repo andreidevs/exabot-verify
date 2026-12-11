@@ -18,6 +18,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxkbcommon0 \
     libpango-1.0-0 \
     libcairo2 \
+    libdbus-1-3 \
+    libatk1.0-0 \
+    libatk-bridge2.0-0 \
+    libcups2 \
+    libatspi2.0-0 \
+    procps \
+    xvfb \
+    xauth \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
@@ -30,8 +38,9 @@ COPY . .
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+ENV DISPLAY=:99
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD pgrep -f "python.*bot.py" || exit 1
+    CMD pgrep -f "^python.*bot.py" || exit 1
 
-CMD ["python", "-u", "bot.py"]
+CMD ["sh", "-c", "rm -f /tmp/.X99-lock && Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp & exec python -u bot.py"]
