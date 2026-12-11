@@ -376,7 +376,11 @@ async def _handle_standard_verification(
                 return None
 
             checked_step = verifier.check_step()
-            verifier._expected_step = checked_step
+            # Only lock an expected step when we actually read one. An empty
+            # string from a failed pre-check must not later reject a valid
+            # collectStudentPersonalInfo.
+            if checked_step:
+                verifier._expected_step = checked_step
 
             if not db.deduct_balance(user_id, VERIFY_COST):
                 early_reply = "Failed to deduct credits. Please try again later."

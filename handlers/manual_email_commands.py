@@ -592,7 +592,9 @@ async def _run(
             problem = verifier.check_problem(allow_email_loop=True)
             if problem:
                 raise RuntimeError(problem)
-            verifier._expected_step = verifier.check_step()
+            checked_step = verifier.check_step()
+            if checked_step:
+                verifier._expected_step = checked_step
             email = details["email"]
             if auto:
                 inbox = temp_email.create_inbox(

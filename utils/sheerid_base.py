@@ -1618,8 +1618,12 @@ class BaseSheerIDVerifier:
         if status == 200 and isinstance(data, dict):
             step = data.get("currentStep")
             expected = getattr(self, "_expected_step", None)
+            # An empty string is not a real expected step. check_step() returns
+            # "" when the pre-check could not read the state (proxy hiccup,
+            # empty response). Treating "" as expected makes a healthy
+            # collectStudentPersonalInfo look like a state change.
             if (
-                expected is not None
+                expected
                 and not getattr(self, "_state_check_consumed", False)
             ):
                 if step != expected:
@@ -1633,6 +1637,7 @@ class BaseSheerIDVerifier:
                         "state changed between checks",
                         step="Verification state",
                         current_step=step,
+                        http_status=status,
                     )
                 self._state_check_consumed = True
             logger.info(
