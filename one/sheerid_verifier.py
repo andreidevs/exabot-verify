@@ -87,15 +87,13 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             school = config.SCHOOLS[school_id]
 
             if not email:
-                # Always prefer a university-domain address that matches the
-                # selected organization (commit 25cf8a7). A temporary inbox is
-                # opened later only if SheerID advances to emailLoop and
-                # TEMP_EMAIL_ENABLED=1; the loop is then moved to the disposable
-                # address the bot can read. This avoids submitting a known
-                # disposable domain (e.g. @guerrillamailblock.com) up front,
-                # which SheerID frequently rejects with fraudRulesReject.
-                mode = (os.getenv("SHEERID_EMAIL_MODE") or "school").strip().lower()
-                if mode == "inbox" and temp_email.is_enabled():
+                # Default is a temporary inbox the bot can read. A school-domain
+                # address has no mailbox, and these programs refuse both the
+                # emailLoop cancel and the override, so the confirmation is
+                # lost. Set SHEERID_EMAIL_MODE=school only if you can read the
+                # university mailbox.
+                mode = (os.getenv("SHEERID_EMAIL_MODE") or "inbox").strip().lower()
+                if mode != "school" and temp_email.is_enabled():
                     email = self.prepare_email_inbox(first_name, last_name)
                 if not email:
                     domain = school.get("domain") or "illinois.edu"
