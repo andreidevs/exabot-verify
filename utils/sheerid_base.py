@@ -1299,6 +1299,24 @@ class BaseSheerIDVerifier:
                 stack.extend(item)
         return ""
 
+
+    def _drop_inbox(self) -> None:
+        """Close and forget a temporary inbox that SheerID will not use.
+
+        Called when an emailAddressOverride is refused: the confirmation stays
+        on the school address, so waiting on this inbox can never succeed.
+        """
+        inbox = getattr(self, "inbox", None)
+        self.inbox = None
+        if inbox is None:
+            return
+        client = getattr(inbox, "_client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
     def prepare_email_inbox(
         self, first_name: str = "", last_name: str = ""
     ) -> Optional[str]:
@@ -1933,14 +1951,32 @@ class BaseSheerIDVerifier:
                             self.email_loop_address = inbox_address
                             if moved.get("currentStep") != "emailLoop":
                                 return moved, status
-                            # Still at emailLoop: finish from the temporary inbox.
+                            # Override accepted and still at emailLoop: the
+                            # confirmation will arrive in the temporary inbox.
                             payload = self._complete_email_loop()
                             return payload, status
+                        # Override refused (invalidRequest). SheerID keeps the
+                        # school address, so the temporary inbox will never
+                        # receive the message. Drop it; waiting 7 minutes here
+                        # is wasted.
                         logger.warning(
-                            "SheerID refused to move the email loop to the temporary "
-                            "inbox; falling back to cancel"
+                            "SheerID refused to move the email loop to %s "
+                            "(invalidRequest); dropping the unused temporary inbox",
+                            inbox_address,
                         )
-            # Existing path: read from the (already prepared) inbox or cancel.
+                        self._drop_inbox()
+                        raise SheerIDStepError(
+                            "SheerID requires an email code for this link, refused "
+                            "to cancel the step, and refused to send the code to a "
+                            "mailbox the bot can read. The code went to the school "
+                            "address and cannot be retrieved.",
+                            step="Email loop",
+                            http_status=400,
+                            error_ids=["invalidRequest", "invalidStep"],
+                            current_step="emailLoop",
+                        )
+            # Inbox was prepared before submit (mode=inbox): the message went
+            # there, so it is safe to wait for it.
             payload = self._complete_email_loop()
         return payload, status
 
