@@ -1,90 +1,39 @@
-"""Random Name Generator"""
+"""Random Name Generator using Faker for realistic names."""
 import random
+
+try:
+    from faker import Faker
+    fake = Faker("en_US")
+    HAS_FAKER = True
+except ImportError:
+    HAS_FAKER = False
 
 
 class NameGenerator:
-    """English Name Generator"""
-    
-    ROOTS = {
-        'prefixes': ['Al', 'Bri', 'Car', 'Dan', 'El', 'Fer', 'Gar', 'Har', 'Jes', 'Kar', 
-                    'Lar', 'Mar', 'Nor', 'Par', 'Quin', 'Ros', 'Sar', 'Tar', 'Val', 'Wil'],
-        'middles': ['an', 'en', 'in', 'on', 'ar', 'er', 'or', 'ur', 'al', 'el', 
-                   'il', 'ol', 'am', 'em', 'im', 'om', 'ay', 'ey', 'oy', 'ian'],
-        'suffixes': ['ton', 'son', 'man', 'ley', 'field', 'ford', 'wood', 'stone', 'worth', 'berg',
-                    'stein', 'bach', 'heim', 'gard', 'land', 'wick', 'shire', 'dale', 'brook', 'ridge'],
-        'name_roots': ['Alex', 'Bern', 'Crist', 'Dav', 'Edw', 'Fred', 'Greg', 'Henr', 'Ivan', 'John',
-                      'Ken', 'Leon', 'Mich', 'Nick', 'Oliv', 'Paul', 'Rich', 'Step', 'Thom', 'Will'],
-        'name_endings': ['a', 'e', 'i', 'o', 'y', 'ie', 'ey', 'an', 'en', 'in', 
-                        'on', 'er', 'ar', 'or', 'el', 'al', 'iel', 'ael', 'ine', 'lyn']
-    }
-    
-    PATTERNS = {
-        'first_name': [
-            ['prefix', 'ending'],
-            ['name_root', 'ending'],
-            ['prefix', 'middle', 'ending'],
-            ['name_root', 'middle', 'ending']
-        ],
-        'last_name': [
-            ['prefix', 'suffix'],
-            ['name_root', 'suffix'],
-            ['prefix', 'middle', 'suffix'],
-            ['compound']
-        ]
-    }
-    
-    @classmethod
-    def _generate_component(cls, pattern):
-        """Generate name components from a pattern."""
-        components = []
-        for part in pattern:
-            if part == 'prefix':
-                component = random.choice(cls.ROOTS['prefixes'])
-            elif part == 'middle':
-                component = random.choice(cls.ROOTS['middles'])
-            elif part == 'suffix':
-                component = random.choice(cls.ROOTS['suffixes'])
-            elif part == 'name_root':
-                component = random.choice(cls.ROOTS['name_roots'])
-            elif part == 'ending':
-                component = random.choice(cls.ROOTS['name_endings'])
-            elif part == 'compound':
-                part1 = random.choice(cls.ROOTS['prefixes'])
-                part2 = random.choice(cls.ROOTS['suffixes'])
-                component = part1 + part2
-            else:
-                component = ''
-            
-            components.append(component)
-        
-        return ''.join(components)
-    
-    @classmethod
-    def _format_name(cls, name):
-        """Format name with leading uppercase letter."""
-        return name.capitalize()
-    
+    """English Name Generator (Faker-backed when available)."""
+
     @classmethod
     def generate(cls):
-        """Generate a random English full name."""
-        first_name_pattern = random.choice(cls.PATTERNS['first_name'])
-        last_name_pattern = random.choice(cls.PATTERNS['last_name'])
-        
-        first_name = cls._generate_component(first_name_pattern)
-        last_name = cls._generate_component(last_name_pattern)
-        
+        """Generate a realistic English full name."""
+        if HAS_FAKER:
+            first = fake.first_name()
+            last = fake.last_name()
+        else:
+            # Fallback to simple list if Faker is not installed
+            firsts = ["James", "John", "Robert", "Michael", "William", "David",
+                      "Richard", "Joseph", "Thomas", "Charles", "Emma", "Olivia",
+                      "Ava", "Sophia", "Isabella", "Mia", "Charlotte", "Amelia"]
+            lasts = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia",
+                     "Miller", "Davis", "Rodriguez", "Martinez", "Hernandez",
+                     "Lopez", "Gonzalez", "Wilson", "Anderson", "Thomas"]
+            first = random.choice(firsts)
+            last = random.choice(lasts)
+
         return {
-            'first_name': cls._format_name(first_name),
-            'last_name': cls._format_name(last_name),
-            'full_name': f"{cls._format_name(first_name)} {cls._format_name(last_name)}"
+            "first_name": first,
+            "last_name": last,
+            "full_name": f"{first} {last}",
         }
-
-
-def generate_email(school_domain='MIT.EDU'):
-    """Generate a random school email address."""
-    chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-    username = ''.join(random.choice(chars) for _ in range(8))
-    return f"{username}@{school_domain}"
 
 
 def generate_birth_date():
@@ -93,4 +42,3 @@ def generate_birth_date():
     month = str(random.randint(1, 12)).zfill(2)
     day = str(random.randint(1, 28)).zfill(2)
     return f"{year}-{month}-{day}"
-
