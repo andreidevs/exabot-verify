@@ -537,6 +537,29 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
         self.assertEqual(verifier.check_step(), "collectStudentPersonalInfo")
         self.assertEqual(len(calls), 1)
 
+    def test_brightdata_isp_zone_omits_state_and_rebuilds_session_on_retry(self):
+        isp = BaseSheerIDVerifier(
+            verification_id="abc",
+            proxy="http://brd-customer-c1-zone-isp_proxy1:secret@brd.superproxy.io:33335",
+        )
+        self.addCleanup(isp.close)
+        first_session = isp.session_id
+        self.assertIn(f"-session-{first_session}-country-us:secret@", isp.proxy)
+        self.assertNotIn("-state-", isp.proxy)
+
+        isp.session_id = "newsession123456"
+        isp._apply_session_proxy()
+        self.assertIn("-session-newsession123456-country-us:secret@", isp.proxy)
+        self.assertNotIn(first_session, isp.proxy)
+        self.assertNotIn("-state-", isp.proxy)
+
+        resi = BaseSheerIDVerifier(
+            verification_id="abc",
+            proxy="http://brd-customer-c1-zone-residential1:secret@brd.superproxy.io:33335",
+        )
+        self.addCleanup(resi.close)
+        self.assertIn("-country-us-state-ny:secret@", resi.proxy)
+
 
 if __name__ == "__main__":
     unittest.main()

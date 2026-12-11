@@ -144,6 +144,8 @@ class BaseSheerIDVerifier:
                 except Exception:
                     proxy = ""
         self.proxy = (proxy or "").strip()
+        # Храним базовый URL прокси без суффиксов сессии/гео для корректной пересборки на повторах.
+        self._proxy_base = self.proxy
         self._fixed_proxy = bool(self.proxy)
         # Free, open-source proxy pool: used only when no fixed proxy is set.
         # Rotation happens between attempts, inside _new_attempt.
@@ -397,7 +399,7 @@ class BaseSheerIDVerifier:
 
         if not getattr(self, "session_id", None):
             self.session_id = uuid.uuid4().hex
-        base = self.proxy
+        base = getattr(self, "_proxy_base", None) or self.proxy
         if not base:
             # Fall back to env/config proxy.
             base = os.getenv("SHEERID_PROXY", "") or ""
@@ -408,37 +410,39 @@ class BaseSheerIDVerifier:
                     base = getattr(_config, "SHEERID_PROXY", "") or ""
                 except Exception:
                     base = ""
+            if base:
+                self._proxy_base = base
         if not base:
             self.proxy = ""
             return
         # Bright Data style: append session + geo to the username.
         if "brd.superproxy.io" in base or "brd-customer" in base:
-            import re as _re
-
             if "://" in base:
                 scheme, rest = base.split("://", 1)
             else:
                 scheme, rest = "http", base
             if "@" in rest:
                 auth, host = rest.rsplit("@", 1)
-                # Split the password off the username so the session/geo
-                # suffixes attach to the username only (Bright Data format).
                 if ":" in auth:
                     username, password = auth.split(":", 1)
                 else:
                     username, password = auth, ""
-                if "-session-" in username:
-                    username = _re.sub(
-                        r"-session-[A-Za-z0-9_]+",
-                        f"-session-{self.session_id}",
-                        username,
-                    )
-                else:
-                    username = f"{username}-session-{self.session_id}"
-                if "-country-" not in username:
-                    username = f"{username}-country-us"
-                if "-state-" not in username:
-                    # prefer NY then PA fallback; default NY
+                # Удаляем прежние суффиксы, чтобы на ретраях подставился новый session_id.
+                for suffix in ("-session-", "-country-", "-state-"):
+                    idx = username.find(suffix)
+                    if idx != -1:
+                        username = username[:idx]
+                username = f"{username}-session-{self.session_id}-country-us"
+                # Таргетинг по штату в Bright Data доступен только для residential/mobile;
+                # для ISP/datacenter/static зон суффикс -state- даёт HTTP 407.
+                zone = ""
+                if "-zone-" in username:
+                    zone = username.split("-zone-", 1)[1].split("-", 1)[0]
+                zone_l = zone.lower()
+                isp_like = any(
+                    k in zone_l for k in ("isp", "dc", "datacenter", "static")
+                )
+                if not isp_like:
                     username = f"{username}-state-ny"
                 auth = f"{username}:{password}" if password else username
                 base = f"{scheme}://{auth}@{host}"
@@ -766,6 +770,9 @@ class BaseSheerIDVerifier:
             new_proxy = proxy_pool.next_proxy()
             if new_proxy:
                 self.proxy = new_proxy
+                self._proxy_base = new_proxy
+        if not getattr(self, "_proxy_base", None):
+            self._proxy_base = self.proxy
         # Apply sticky session + geo to the proxy before building the client.
         self._apply_session_proxy()
         # Rebuild the HTTP client for this attempt.
