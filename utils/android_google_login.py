@@ -162,3 +162,28 @@ def login_google(email: str, password: str, totp_secret: str = "") -> str:
     except Exception as exc:
         logger.exception("Android login failed")
         return f"error: {exc}"
+
+
+def ensure_google_one(timeout=120) -> str:
+    """Install Google One if missing. Looks for apks/google-one.apk first."""
+    import os
+    pkg = "com.google.android.apps.subscriptions.red"
+    r = _adb("shell", "pm", "path", pkg)
+    if "package:" in (r.stdout or ""):
+        return "Google One already installed"
+
+    # Look for local APK in the project
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    local_apk = os.path.join(here, "apks", "google-one.apk")
+    if os.path.isfile(local_apk):
+        _adb("push", local_apk, "/data/local/tmp/google-one.apk")
+        _adb("shell", "pm", "install", "-r", "/data/local/tmp/google-one.apk")
+        time.sleep(2)
+        r = _adb("shell", "pm", "path", pkg)
+        if "package:" in (r.stdout or ""):
+            return "Google One installed from apks/google-one.apk"
+
+    # Fallback: open Play Store
+    _adb("shell", "am", "start", "-a", "android.intent.action.VIEW",
+         "-d", "market://details?id=" + pkg)
+    return "Google One not found. Put the APK in apks/google-one.apk or install from Play Store (noVNC :6080)."
