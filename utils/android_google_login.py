@@ -146,8 +146,8 @@ class AndroidGoogleLogin:
             except Exception as exc:
                 logger.info("TOTP skipped: %s", exc)
 
-        # Dismiss common post-login dialogs
-        for pattern in ("(?i)don't sync", "(?i)don't turn on", "(?i)i agree", "(?i)accept", "(?i)skip"):
+        # Закрыть стандартные экраны после входа
+        for pattern in ("(?i)don't sync", "(?i)don't turn on", "(?i)i agree", "(?i)more", "(?i)accept", "(?i)skip"):
             self._click_if_exists(textMatches=pattern)
             time.sleep(1)
 
