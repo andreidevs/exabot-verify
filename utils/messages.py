@@ -78,7 +78,7 @@ def get_help_message(is_admin: bool = False) -> str:
         "/buy [package] — credit packages\n"
         "/orders — your payment orders\n"
         "/g1 — Google One free trial / SKU tools (Shadowrocket)\n"
-        "/g1run email:password:2fa — login then run G1 Frida SKU script\n"
+        "/g1run email:password:2fa — login into Android emulator then run G1 script\n"
         "/g1script [batch|dry] — run G1 Frida script on the account already logged in on MuMu\n"
         "/g1login email:password:2fa — login into Docker Android emulator then run G1 script\n"
         "\n🎓 VERIFICATIONS\n"

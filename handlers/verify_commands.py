@@ -1230,17 +1230,14 @@ async def g1script_command(update: Update, context: ContextTypes.DEFAULT_TYPE, d
 
 
 async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
-    """Login with email:password:2fa then run the G1 Frida SKU script."""
+    """Login with email:password:2fa into the Android emulator then run the G1 Frida script."""
     if await reject_group_command(update):
         return
     raw = " ".join(context.args or []).strip()
     if not raw and update.message and update.message.text:
         raw = update.message.text
     from utils.account_line import parse_account_line
-    from utils import proxy_session
-    from utils.google_login import login_google
-    from utils.sheerid_browser import SheerIDBrowser
-    from utils.captcha_solver import CaptchaSolver
+    from utils.android_google_login import login_google as android_login
     import subprocess, os, sys
 
     account = parse_account_line(raw)
@@ -1248,53 +1245,28 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         await update.message.reply_text(
             "Format: /g1run email:password:2fa_secret\n"
             "Example: /g1run name@gmail.com:password:BASE32SECRET\n\n"
-            "After login the Pro free-trial stack script will run (requires MuMu + Frida on the host)."
+            "Logs into the Docker Android emulator, then runs the G1 SKU script."
         )
         return
 
-    proxy_session.remember_account(update.effective_user.id, account)
-    sticky = proxy_session.get_session(update.effective_user.id)
-    if not sticky:
-        sticky, _, _ = await asyncio.to_thread(
-            proxy_session.create_clean_session, update.effective_user.id, ""
-        )
-
     status = await update.message.reply_text(
-        "Signing in to Google as " + account["email"] + " ...\nThen running G1 SKU script."
+        "Logging into Android emulator as " + account["email"] + "...\nThen running G1 script."
     )
 
     def _login():
-        browser = SheerIDBrowser(
-            verification_id="",
-            url="https://accounts.google.com/",
-            headless=False,
-            proxy=sticky.get("proxy") or "",
-        )
-        browser.open()
-        try:
-            solver = CaptchaSolver()
-        except Exception:
-            solver = None
-        result = login_google(
-            browser.page,
+        return android_login(
             account["email"],
             account["password"],
-            account["totp_secret"],
-            solver,
+            account.get("totp_secret") or "",
         )
-        return result, browser.page.url if browser.page else ""
 
     try:
-        result, url = await asyncio.to_thread(_login)
+        login_result = await asyncio.to_thread(_login)
     except Exception as exc:
-        await status.edit_text("Google login failed: " + str(exc))
+        await status.edit_text("Android login failed: " + str(exc))
         return
 
-    if "ok" not in (result or "").lower() and "finished" not in (result or "").lower():
-        await status.edit_text("Login result: " + result + "\n" + url + "\nScript not started.")
-        return
-
-    await status.edit_text("Login ok. Starting G1 Frida script (g1stack.py --batch)...")
+    await status.edit_text("Login step: " + login_result + "\nStarting G1 script...")
 
     script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
     script = os.path.join(script_dir, "g1stack.py")
@@ -1302,24 +1274,24 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         await status.edit_text("Script not found: " + script)
         return
 
-    def _run_script():
+    def _run():
         proc = subprocess.run(
             [sys.executable, script, "--batch"],
             cwd=script_dir,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=360,
         )
-        out = (proc.stdout or "") + (proc.stderr or "")
-        return proc.returncode, out[-3500:]  # last part to fit Telegram
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return proc.returncode, out[-3800:]
 
     try:
-        code, output = await asyncio.to_thread(_run_script)
+        code, output = await asyncio.to_thread(_run)
     except Exception as exc:
-        await status.edit_text("Script failed to start: " + str(exc))
+        await status.edit_text("Script failed: " + str(exc))
         return
 
-    msg = "Script finished (code " + str(code) + "):\n" + (output or "(no output)")
+    msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
     if len(msg) > 4000:
         msg = msg[:4000] + "\n...truncated"
     await status.edit_text(msg)
