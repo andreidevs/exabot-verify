@@ -232,3 +232,45 @@ def skip_google_one_onboarding(max_steps=8) -> str:
         else:
             break
     return f"onboarding taps: {tapped}"
+
+
+def ensure_play_store_account(max_steps=6) -> str:
+    """Open Play Store and accept account / terms so BillingClient can see the user."""
+    pkg = "com.android.vending"
+    _adb("shell", "am", "start", "-n", pkg + "/com.google.android.finsky.activities.MainActivity")
+    time.sleep(4)
+    labels = ("Accept", "I agree", "Continue", "Next", "OK", "Got it", "Sign in", "Yes")
+    tapped = 0
+    for _ in range(max_steps):
+        r = _adb("shell", "uiautomator", "dump", "/sdcard/ps.xml")
+        xml = _adb("shell", "cat", "/sdcard/ps.xml").stdout or ""
+        hit = None
+        for lab in labels:
+            if f'text="{lab}"' in xml:
+                hit = lab
+                break
+        if not hit:
+            break
+        try:
+            from uiautomator import Device
+            d = Device()
+            el = d(text=hit)
+            if el.exists:
+                el.click()
+                tapped += 1
+                time.sleep(2)
+                continue
+        except Exception:
+            pass
+        import re
+        m = re.search(rf'text="{re.escape(hit)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            _adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+            tapped += 1
+            time.sleep(2)
+        else:
+            break
+    # force account sync
+    _adb("shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
+    return f"Play Store prep taps: {tapped}"
