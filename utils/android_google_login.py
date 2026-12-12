@@ -427,3 +427,70 @@ def full_prep() -> str:
     g1_res = skip_google_one_onboarding(max_steps=12)
     _adb(*adb_prefix, "shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
     return f"{play_res}; {g1_res}"
+
+
+def login_play_store(email: str, password: str, totp_secret: str = "") -> str:
+    """Sign into Google Play Store directly so BillingClient sees the account."""
+    serial = ensure_adb_connected()
+    if not serial:
+        return "no adb"
+    adb = lambda *a, **k: _adb("-s", serial, *a, **k)
+    # Launch Play Store
+    adb("shell", "am", "start", "-n", "com.android.vending/com.google.android.finsky.activities.MainActivity")
+    time.sleep(5)
+    d = Device(serial) if Device is not None else None
+    if d is None:
+        return "uiautomator missing"
+
+    # Tap Sign in / Add account if present
+    for lab in ("Sign in", "Add account", "Sign In"):
+        el = d(text=lab)
+        if el.exists:
+            el.click()
+            time.sleep(3)
+            break
+
+    # If email field appears, fill it
+    if d(className="android.widget.EditText").exists:
+        d(className="android.widget.EditText").set_text(email)
+        time.sleep(1)
+        for lab in ("Next", "NEXT"):
+            if d(text=lab).exists:
+                d(text=lab).click()
+                break
+        else:
+            d.press.enter()
+        time.sleep(3)
+
+    # Password
+    if d(className="android.widget.EditText").exists:
+        d(className="android.widget.EditText").set_text(password)
+        time.sleep(1)
+        for lab in ("Next", "NEXT"):
+            if d(text=lab).exists:
+                d(text=lab).click()
+                break
+        else:
+            d.press.enter()
+        time.sleep(4)
+
+    # TOTP
+    if totp_secret:
+        try:
+            from utils.account_line import totp_code
+            code = totp_code(totp_secret)
+            if d(className="android.widget.EditText").exists:
+                d(className="android.widget.EditText").set_text(code)
+                time.sleep(1)
+                d.press.enter()
+                time.sleep(3)
+        except Exception:
+            pass
+
+    # Accept any remaining dialogs
+    for lab in ("I agree", "Accept", "Continue", "OK", "Got it", "Yes"):
+        el = d(text=lab)
+        if el.exists:
+            el.click()
+            time.sleep(1.5)
+    return "play store login attempted"

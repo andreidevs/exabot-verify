@@ -1121,7 +1121,7 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one, full_prep
+    from utils.android_google_login import ensure_google_one, full_prep, login_play_store
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
     await status.edit_text(
@@ -1243,11 +1243,12 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
 
     try:
         login_result = await asyncio.to_thread(_login)
+        await asyncio.to_thread(login_play_store, account['email'], account['password'], account.get('totp_secret') or '')
     except Exception as exc:
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one, full_prep
+    from utils.android_google_login import ensure_google_one, full_prep, login_play_store
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
     await status.edit_text(
