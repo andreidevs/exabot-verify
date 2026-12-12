@@ -676,14 +676,14 @@ def type_text(s: str):
 
 
 def slow_type(s: str, delay=0.08):
-    """逐字符输入，防输入法吞字（原版漏了这个函数）"""
-    for ch in s:
+    """逐字符输入，防输入法吞字；одинарные кавычки без лишнего backslash для спецсимволов."""
+    for ch in str(s):
         if ch == " ":
-            sh("shell", "input text '%s'")
-        elif ch in "'\"`$&|;<>()":
-            sh("shell", "input text '%s'" % _esc_input(ch))
+            sh("shell", "input text %s")
+        elif ch == "'":
+            sh("shell", 'input text "\'"')
         else:
-            sh("shell", "input text '%s'" % _esc_input(ch))
+            sh("shell", "input text '" + ch + "'")
         time.sleep(delay)
 
 
@@ -2028,6 +2028,19 @@ def confirm_zero(wait=45, password="") -> dict:
 
         if is_zero_ok:
             if tap_button_exact(*_final_btns):
+                # Wait briefly and verify the sheet actually advanced (first tap can land mid-animation
+                # while the payment method row is still settling).
+                time.sleep(3)
+                after = screen_text()
+                after_parts = {p.strip().lower() for p in after.split("|")} if after else set()
+                still_on_sheet = (
+                    bool(after_parts)
+                    and any(b.lower() in after_parts for b in _final_btns)
+                    and not any(k in after.lower() for k in ("verify", "forgot password", "验证", "подтвердите"))
+                )
+                if still_on_sheet:
+                    note("Subscribe 按钮仍在屏幕上，重试点击…")
+                    continue
                 out["confirmed"] = True
                 ok(zero_note)
                 return out

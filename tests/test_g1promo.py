@@ -238,7 +238,7 @@ class G1PromoScriptTests(unittest.TestCase):
                 return "Buy" in labels  # tap Buy on step 1
             return "Subscribe" in labels  # tap Subscribe on step 2
 
-        with mock.patch.object(ultra0_opt, "screen_text", side_effect=[step1, step2]), \
+        with mock.patch.object(ultra0_opt, "screen_text", side_effect=[step1, step2, "Verify password"]), \
              mock.patch.object(ultra0_opt, "tap_button_exact", side_effect=_fake_tap), \
              mock.patch("time.sleep"):
             res = ultra0_opt.confirm_zero(wait=6)
@@ -247,7 +247,9 @@ class G1PromoScriptTests(unittest.TestCase):
 
         # EN free trial with post-trial price -> safe to confirm
         with mock.patch.object(
-            ultra0_opt, "screen_text", return_value="Google One Free trial 3 months. Then $19.99/month. Subscribe"
+            ultra0_opt,
+            "screen_text",
+            side_effect=["Google One Free trial 3 months. Then $19.99/month. Subscribe", "Subscribed!"],
         ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
              mock.patch("time.sleep"):
             res = ultra0_opt.confirm_zero(wait=4)
@@ -256,12 +258,24 @@ class G1PromoScriptTests(unittest.TestCase):
 
         # RU free trial with post-trial RUB price -> safe to confirm
         with mock.patch.object(
-            ultra0_opt, "screen_text", return_value="Бесплатный пробный период 3 мес. Далее 1 990 ₽/мес. Подписаться"
+            ultra0_opt,
+            "screen_text",
+            side_effect=["Бесплатный пробный период 3 мес. Далее 1 990 ₽/мес. Подписаться", "Подписка оформлена"],
         ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
              mock.patch("time.sleep"):
             res = ultra0_opt.confirm_zero(wait=4)
             self.assertTrue(res["confirmed"])
             m_tap.assert_called_once()
+
+        # slow_type does not inject literal backslashes before special chars inside single quotes
+        sent = []
+        with mock.patch.object(ultra0_opt, "sh", side_effect=lambda *a, **kw: sent.append(a[-1]) or ""), \
+             mock.patch("time.sleep"):
+            ultra0_opt.slow_type("A!$' ", delay=0)
+        self.assertEqual(
+            sent,
+            ["input text 'A'", "input text '!'", "input text '$'", 'input text "\'"', "input text %s"],
+        )
 
         # Paid charge in RUB without free trial -> MUST NOT tap Subscribe
         with mock.patch.object(
