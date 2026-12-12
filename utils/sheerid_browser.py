@@ -665,6 +665,28 @@ class SheerIDBrowser:
         self._last_url = url
         logger.info("Browser URL changed: %s", url)
 
+    def look_around(self) -> None:
+        """Move and scroll like a person reading the form before submitting."""
+        if self.page is None:
+            return
+        try:
+            box = self.viewport or {"width": 1366, "height": 768}
+            width = int(box.get("width") or 1366)
+            height = int(box.get("height") or 768)
+            human_pause(1.2, 2.8)
+            for _ in range(random.randint(3, 6)):
+                x = random.randint(80, max(120, width - 80))
+                y = random.randint(80, max(120, height - 80))
+                self.page.mouse.move(x, y, steps=random.randint(8, 18))
+                time.sleep(random.uniform(0.15, 0.45))
+            self.page.mouse.wheel(0, random.randint(120, 360))
+            human_pause(0.6, 1.4)
+            self.page.mouse.wheel(0, -random.randint(40, 160))
+            human_pause(0.8, 2.0)
+            logger.info("Human-like pause finished before submit")
+        except Exception as exc:
+            logger.debug("look_around skipped: %s", exc)
+
     def goto(self, url: str, timeout_ms: int = 90000) -> str:
         """Open ``url`` in the open page, like a click in the email.
 
@@ -674,6 +696,7 @@ class SheerIDBrowser:
         if self.page is None:
             raise BrowserUnavailable("Browser page is not open")
         logger.info("Browser opens %s", url)
+        human_pause(1.5, 3.5)
         self.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         try:
             self.page.wait_for_load_state("networkidle", timeout=10000)

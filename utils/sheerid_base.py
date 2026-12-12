@@ -1960,6 +1960,9 @@ class BaseSheerIDVerifier:
         )
 
     def submit_collect_step(self, collect_step: str, body: Dict) -> Tuple[Dict, int]:
+        browser = getattr(self, "_browser", None)
+        if browser is not None and hasattr(browser, "look_around"):
+            browser.look_around()
         """Submit the personal-info step only to a verification that wants it.
 
         The current step is read from SheerID first. A verification that is
