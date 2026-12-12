@@ -274,3 +274,61 @@ def ensure_play_store_account(max_steps=6) -> str:
     # force account sync
     _adb("shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
     return f"Play Store prep taps: {tapped}"
+
+
+def _tap_any(labels, retries=1) -> bool:
+    """Try to tap the first matching label via uiautomator or xml dump."""
+    import re
+    for _ in range(retries):
+        try:
+            from uiautomator import Device
+            d = Device()
+            for lab in labels:
+                el = d(text=lab)
+                if el.exists:
+                    el.click()
+                    time.sleep(1.2)
+                    return True
+                el = d(textContains=lab)
+                if el.exists:
+                    el.click()
+                    time.sleep(1.2)
+                    return True
+        except Exception:
+            pass
+        r = _adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+        xml = _adb("shell", "cat", "/sdcard/ui.xml").stdout or ""
+        for lab in labels:
+            m = re.search(rf'text="{re.escape(lab)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                _adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+                time.sleep(1.2)
+                return True
+        time.sleep(0.8)
+    return False
+
+
+def full_prep() -> str:
+    """Open Play Store, accept terms, open Google One, skip onboarding. Fully automatic."""
+    logs = []
+    # 1. Play Store
+    _adb("shell", "am", "start", "-n", "com.android.vending/com.google.android.finsky.activities.MainActivity")
+    time.sleep(5)
+    for _ in range(10):
+        if _tap_any(("Accept", "I agree", "Continue", "Next", "OK", "Got it", "Sign in", "Yes", "Agree")):
+            logs.append("play-tap")
+        else:
+            break
+    # 2. Google One
+    _adb("shell", "monkey", "-p", "com.google.android.apps.subscriptions.red", "-c", "android.intent.category.LAUNCHER", "1")
+    time.sleep(4)
+    for _ in range(12):
+        if _tap_any(("Get started", "Get Started", "Next", "Continue", "Skip", "I agree",
+                     "Accept", "OK", "Got it", "Not now", "No thanks", "Later", "Done", "Yes")):
+            logs.append("g1-tap")
+        else:
+            break
+    # 3. sync
+    _adb("shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
+    return "prep done (" + str(len(logs)) + " taps)"
