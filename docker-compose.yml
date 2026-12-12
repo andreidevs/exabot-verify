@@ -117,7 +117,7 @@ services:
 
 
   android:
-    image: budtmo/docker-android:emulator_playstore_11.0
+    image: budtmo/docker-android:emulator_11.0
     container_name: exabot-android
     restart: unless-stopped
     privileged: true

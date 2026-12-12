@@ -259,9 +259,10 @@ def login_google(email: str, password: str, totp_secret: str = "") -> str:
 
 def ensure_google_one(timeout=180) -> str:
     """Install Google One if missing. Prefers apks/google-one.apk."""
-    import os
+    serial = ensure_adb_connected()
+    adb_prefix = ["-s", serial] if serial else []
     pkg = "com.google.android.apps.subscriptions.red"
-    r = _adb("shell", "pm", "path", pkg)
+    r = _adb(*adb_prefix, "shell", "pm", "path", pkg)
     if "package:" in (r.stdout or ""):
         return "Google One already installed"
 
@@ -271,13 +272,13 @@ def ensure_google_one(timeout=180) -> str:
         return "APK missing: put google-one.apk into apks/ folder"
 
     logger.info("Pushing Google One APK (%s bytes)", os.path.getsize(local_apk))
-    push = _adb("push", local_apk, "/data/local/tmp/google-one.apk", timeout=120)
+    push = _adb(*adb_prefix, "push", local_apk, "/data/local/tmp/google-one.apk", timeout=120)
     if push.returncode != 0:
         return "adb push failed: " + (push.stderr or push.stdout or "")[:200]
 
-    inst = _adb("shell", "pm", "install", "-r", "-d", "/data/local/tmp/google-one.apk", timeout=120)
+    inst = _adb(*adb_prefix, "shell", "pm", "install", "-r", "-d", "/data/local/tmp/google-one.apk", timeout=120)
     time.sleep(2)
-    r = _adb("shell", "pm", "path", pkg)
+    r = _adb(*adb_prefix, "shell", "pm", "path", pkg)
     if "package:" in (r.stdout or ""):
         return "Google One installed OK"
     return "install failed: " + (inst.stdout or inst.stderr or "")[:300]
@@ -364,101 +365,65 @@ def skip_google_one_onboarding(max_steps: int = 12) -> str:
     return f"onboarding taps: {tapped}"
 
 
-def ensure_play_store_account(max_steps=6) -> str:
-    """Open Play Store and accept account / terms so BillingClient can see the user."""
-    pkg = "com.android.vending"
-    _adb("shell", "am", "start", "-n", pkg + "/com.google.android.finsky.activities.MainActivity")
-    time.sleep(4)
-    labels = ("Accept", "I agree", "Continue", "Next", "OK", "Got it", "Sign in", "Yes")
-    tapped = 0
-    for _ in range(max_steps):
-        r = _adb("shell", "uiautomator", "dump", "/sdcard/ps.xml")
-        xml = _adb("shell", "cat", "/sdcard/ps.xml").stdout or ""
-        hit = None
-        for lab in labels:
-            if f'text="{lab}"' in xml:
-                hit = lab
-                break
-        if not hit:
-            break
-        try:
-            from uiautomator import Device
-            d = Device()
-            el = d(text=hit)
-            if el.exists:
-                el.click()
-                tapped += 1
-                time.sleep(2)
-                continue
-        except Exception:
-            pass
-        import re
-        m = re.search(rf'text="{re.escape(hit)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
-        if m:
-            x1, y1, x2, y2 = map(int, m.groups())
-            _adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
-            tapped += 1
-            time.sleep(2)
-        else:
-            break
-    # force account sync
-    _adb("shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
-    return f"Play Store prep taps: {tapped}"
-
-
-def _tap_any(labels, retries=1) -> bool:
-    """Try to tap the first matching label via uiautomator or xml dump."""
+def _tap_any(labels, d=None, retries: int = 1) -> bool:
+    """Нажимает первую кнопку с точным регистронезависимым совпадением текста через uiautomator."""
     import re
+
+    if Device is None:
+        return False
+    if d is None:
+        serial = ensure_adb_connected()
+        d = Device(serial) if serial else Device()
+
     for _ in range(retries):
         try:
-            from uiautomator import Device
-            d = Device()
-            for lab in labels:
-                el = d(text=lab)
-                if el.exists:
-                    el.click()
-                    time.sleep(1.2)
-                    return True
-                el = d(textContains=lab)
-                if el.exists:
-                    el.click()
-                    time.sleep(1.2)
-                    return True
+            anr = d(resourceId="android:id/aerr_close")
+            if anr.exists:
+                anr.click.wait()
+                time.sleep(1.0)
         except Exception:
             pass
-        r = _adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-        xml = _adb("shell", "cat", "/sdcard/ui.xml").stdout or ""
+
         for lab in labels:
-            m = re.search(rf'text="{re.escape(lab)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
-            if m:
-                x1, y1, x2, y2 = map(int, m.groups())
-                _adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
-                time.sleep(1.2)
-                return True
+            pat = f"(?i)^{re.escape(lab)}$"
+            try:
+                el = d(textMatches=pat)
+                if not el.exists:
+                    el = d(descriptionMatches=pat)
+                if el.exists:
+                    el.click.wait()
+                    time.sleep(1.5)
+                    return True
+            except Exception:
+                pass
         time.sleep(0.8)
     return False
 
 
-def full_prep() -> str:
-    """Open Play Store, accept terms, open Google One, skip onboarding. Fully automatic."""
-    logs = []
-    # 1. Play Store
-    _adb("shell", "am", "start", "-n", "com.android.vending/com.google.android.finsky.activities.MainActivity")
-    time.sleep(5)
-    for _ in range(10):
-        if _tap_any(("Accept", "I agree", "Continue", "Next", "OK", "Got it", "Sign in", "Yes", "Agree")):
-            logs.append("play-tap")
-        else:
-            break
-    # 2. Google One
-    _adb("shell", "monkey", "-p", "com.google.android.apps.subscriptions.red", "-c", "android.intent.category.LAUNCHER", "1")
+def ensure_play_store_account(max_steps: int = 6) -> str:
+    """Открывает Play Store и подтверждает первичные экраны аккаунта."""
+    serial = ensure_adb_connected()
+    adb_prefix = ["-s", serial] if serial else []
+    pkg = "com.android.vending"
+    _adb(*adb_prefix, "shell", "am", "start", "-n", pkg + "/com.google.android.finsky.activities.MainActivity")
     time.sleep(4)
-    for _ in range(12):
-        if _tap_any(("Get started", "Get Started", "Next", "Continue", "Skip", "I agree",
-                     "Accept", "OK", "Got it", "Not now", "No thanks", "Later", "Done", "Yes")):
-            logs.append("g1-tap")
+    d = Device(serial) if (Device is not None and serial) else (Device() if Device is not None else None)
+    labels = ("Accept", "I agree", "Continue", "Next", "OK", "Got it", "Sign in", "Yes", "Agree")
+    tapped = 0
+    for _ in range(max_steps):
+        if _tap_any(labels, d=d):
+            tapped += 1
         else:
             break
-    # 3. sync
-    _adb("shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
-    return "prep done (" + str(len(logs)) + " taps)"
+    _adb(*adb_prefix, "shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
+    return f"Play Store prep taps: {tapped}"
+
+
+def full_prep() -> str:
+    """Открывает Play Store, затем запускает Google One и проходит его онбординг."""
+    serial = ensure_adb_connected()
+    adb_prefix = ["-s", serial] if serial else []
+    play_res = ensure_play_store_account(max_steps=8)
+    g1_res = skip_google_one_onboarding(max_steps=12)
+    _adb(*adb_prefix, "shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
+    return f"{play_res}; {g1_res}"

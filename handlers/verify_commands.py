@@ -1121,12 +1121,11 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one, full_prep, skip_google_one_onboarding
+    from utils.android_google_login import ensure_google_one, full_prep
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
-    onboard = await asyncio.to_thread(skip_google_one_onboarding)
     await status.edit_text(
-        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\n" + onboard + "\nStarting G1 script..."
+        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
     )
 
     # Run the Frida script
@@ -1248,12 +1247,11 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one, full_prep, skip_google_one_onboarding
+    from utils.android_google_login import ensure_google_one, full_prep
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
-    onboard = await asyncio.to_thread(skip_google_one_onboarding)
     await status.edit_text(
-        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\n" + onboard + "\nStarting G1 script..."
+        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
     )
 
     script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
