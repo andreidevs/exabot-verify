@@ -293,7 +293,11 @@ def ensure_google_one(timeout=180) -> str:
     if push.returncode != 0:
         return "adb push failed: " + (push.stderr or push.stdout or "")[:200]
 
-    inst = _adb(*adb_prefix, "shell", "pm", "install", "-r", "-d", "/data/local/tmp/google-one.apk", timeout=120)
+    inst = _adb(
+        *adb_prefix, "shell", "pm", "install", "-r", "-d",
+        "-i", "com.android.vending", "/data/local/tmp/google-one.apk",
+        timeout=120,
+    )
     time.sleep(2)
     r = _adb(*adb_prefix, "shell", "pm", "path", pkg)
     if "package:" in (r.stdout or ""):

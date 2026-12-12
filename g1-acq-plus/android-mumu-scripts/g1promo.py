@@ -342,12 +342,23 @@ def main():
         U._die("checkout did not launch (code=" + str(launched.get("code")) + ")")
 
     purchase_password = a.password or os.environ.get("G1_PURCHASE_PASSWORD", "")
+    card = None
+    raw_card = (os.environ.get("G1_CARD_JSON") or "").strip()
+    if raw_card:
+        try:
+            parsed_card = json.loads(raw_card)
+            if isinstance(parsed_card, dict) and parsed_card.get("number"):
+                card = parsed_card
+        except ValueError:
+            pass
 
     time.sleep(5)
-    z = U.confirm_zero(wait=60, password=purchase_password)
+    z = U.confirm_zero(wait=60, password=purchase_password, card=card)
     result["confirmed"] = bool(z.get("confirmed"))
     if not z.get("confirmed"):
-        if z.get("needs_payment_method"):
+        if z.get("item_unavailable"):
+            result["status"] = "item_unavailable"
+        elif z.get("needs_payment_method"):
             result["status"] = "needs_payment_method"
         elif z.get("ineligible"):
             result["status"] = "ineligible"
@@ -362,11 +373,23 @@ def main():
     time.sleep(5)
     U.handle_verify(password=purchase_password)
     new = None
+    last_screen = ""
     for _ in range(4):
         time.sleep(5)
         new = G.expiry()
         if new and (not cur or new[2] != cur[2]):
             break
+        last_screen = U.screen_text()
+        low_scr = last_screen.lower()
+        if any(k in low_scr for k in (
+            "not available for purchase", "item you requested is not available",
+            "无法购买您要买的商品", "товар недоступен для покупки",
+        )):
+            U.tap_button_exact("知道了", "OK", "Got it", "Понятно")
+            result["status"] = "item_unavailable"
+            emit(result)
+            U.warn("Play rejected purchase: " + last_screen[:180])
+            return 1
         U.handle_verify(password=purchase_password)
     result["expiry_after"] = new[2] if new else None
     if new and (not cur or new[2] != cur[2]):
@@ -377,7 +400,7 @@ def main():
     result["status"] = "unverified"
     emit(result)
     U.warn("checkout tapped, but library.db still shows no new expiry (screen: "
-           + (U.screen_text()[:180] or "empty") + ")")
+           + ((last_screen or U.screen_text())[:180] or "empty") + ")")
     return 1
 
 

@@ -308,6 +308,35 @@ class G1PromoScriptTests(unittest.TestCase):
             self.assertFalse(res["confirmed"])
             m_tap.assert_not_called()
 
+        # Play error "not available for purchase" -> item_unavailable=True, not confirmed
+        with mock.patch.object(
+            ultra0_opt,
+            "screen_text",
+            return_value="Error | The item you requested is not available for purchase. | Got it",
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True), \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["item_unavailable"])
+            self.assertFalse(res["confirmed"])
+
+        # Card-at-end: Add payment method triggers add_card_in_checkout when card is provided
+        with mock.patch.object(
+            ultra0_opt,
+            "screen_text",
+            side_effect=[
+                "Add payment method to your Google Account. Add card.",
+                "Starting today | 3-month free trial | KZT 9,990.00/month | Subscribe",
+                "Verify password",
+            ],
+        ), mock.patch.object(ultra0_opt, "add_card_in_checkout", return_value=True) as m_card, \
+             mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True), \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(
+                wait=6, card={"number": "4242424242424242", "exp": "1228", "cvc": "123"}
+            )
+            self.assertTrue(res["confirmed"])
+            m_card.assert_called_once()
+
         # Ineligible account in RU -> marked ineligible, not confirmed
         with mock.patch.object(
             ultra0_opt, "screen_text", return_value="Предложение недоступно для этого аккаунта"
@@ -702,6 +731,35 @@ class G1PromoCommandTests(unittest.TestCase):
         m_en.assert_called_once_with("kz")
         self.assertEqual(m_sub.call_args[1]["env"].get("G1_KEEP_PROXY"), "1")
         m_dis.assert_called_once()
+
+    def test_card_flag_passes_env_only_and_formats_item_unavailable(self):
+        u, ctx = self._update([
+            "user@gmail.com:pass123:JBSWY3DPEHPK3PXP",
+            "Xiaomi17ProMax",
+            "--fast",
+            "--card",
+            "4242424242424242:12/28:123:010000",
+        ])
+        unavail_out = (
+            'G1PROMO_RESULT={"family":"xiaomi","status":"item_unavailable",'
+            '"sku":"g1.2tb.ai.3months_eft","offer_id":"eft-3months","zero_offers":1}\n'
+        )
+        with mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=unavail_out, returncode=1)) as m_sub:
+            asyncio.run(g1promo_command(u, ctx, db=None))
+        cmd_str = " ".join(m_sub.call_args[0][0])
+        self.assertNotIn("4242424242424242", cmd_str)
+        card_env = json.loads(m_sub.call_args[1]["env"]["G1_CARD_JSON"])
+        self.assertEqual(card_env["number"], "4242424242424242")
+        self.assertEqual(card_env["exp"], "1228")
+        self.assertEqual(card_env["cvc"], "123")
+        self.assertEqual(card_env["zip"], "010000")
+        final_msg = u.message.edits[-1]
+        self.assertIn("not available for purchase", final_msg.lower())
+        self.assertNotIn("4242424242424242", final_msg)
 
     def test_bot_registers_g1promo_and_spoof(self):
         app = Application.builder().token("123456:TEST-TOKEN").build()

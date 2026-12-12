@@ -1427,7 +1427,8 @@ def _format_promo_output(code: int, output: str, profile: Optional[str] = None) 
             "subscribed": "✅ Google One promo activated!",
             "dry_scan": "🔍 Promo dry scan complete (no purchase)",
             "no_zero_offers": "⚠️ No $0 promo offers matched — nothing purchased",
-            "needs_payment_method": "💳 Trial is eligible ($0), but Google Play requires adding a payment method (card/PayPal) to this account",
+            "needs_payment_method": "💳 Trial is eligible ($0), but Google Play requires adding a payment method (card/PayPal) to this account (or pass --card num:MMYY:cvc[:zip])",
+            "item_unavailable": "⛔ Google Play rejected the purchase ('The item you requested is not available for purchase') — likely account/device eligibility, Play Integrity, or 24h risk cooldown",
             "ineligible": "⚠️ Account is not eligible for this free trial",
             "needs_password": "🔐 Google Play asked for purchase password/PIN — re-run with --pin <pin>",
             "unverified": "⚠️ Subscribe was clicked, but no active subscription appeared in Play library.db yet — check screen/log below",
@@ -1493,6 +1494,7 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     sku_override = ""
     offer_override = ""
     country_override = ""
+    card_override = ""
     positional = []
     idx = 0
     while idx < len(tokens):
@@ -1532,6 +1534,12 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
             country_override = tok.split("=", 1)[1]
         elif low.startswith("--proxy="):
             country_override = tok.split("=", 1)[1]
+        elif low == "--card":
+            if idx + 1 < len(tokens):
+                card_override = tokens[idx + 1]
+                idx += 1
+        elif low.startswith("--card="):
+            card_override = tok.split("=", 1)[1]
         elif not tok.startswith("-"):
             positional.append(tok)
         idx += 1
@@ -1670,6 +1678,16 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
                     sub_env["G1_PURCHASE_PASSWORD"] = purchase_password
                 if proxy_enabled:
                     sub_env["G1_KEEP_PROXY"] = "1"
+                if card_override:
+                    import json as _json
+                    cparts = [p.strip() for p in card_override.replace("/", "").split(":")]
+                    if len(cparts) >= 3:
+                        sub_env["G1_CARD_JSON"] = _json.dumps({
+                            "number": cparts[0],
+                            "exp": cparts[1],
+                            "cvc": cparts[2],
+                            "zip": cparts[3] if len(cparts) > 3 else "",
+                        })
 
                 await status.edit_text(
                     f"{proxy_note}{spoof_note}\n{app_status}\n{prep}\n"

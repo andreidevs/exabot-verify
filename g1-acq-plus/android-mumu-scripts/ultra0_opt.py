@@ -1937,13 +1937,73 @@ def handle_verify(password="") -> bool:
     return changed
 
 
-def confirm_zero(wait=45, password="") -> dict:
+def add_card_in_checkout(card: dict) -> bool:
+    """Card-at-end: fill card details directly inside the Play Store checkout Add-card flow."""
+    if not card or not card.get("number"):
+        return False
+    num = re.sub(r"\D", "", str(card.get("number") or ""))
+    exp = re.sub(r"\D", "", str(card.get("exp") or ""))
+    cvc = re.sub(r"\D", "", str(card.get("cvc") or ""))
+    zip_code = str(card.get("zip") or "").strip()
+    if len(num) < 12 or len(exp) < 4 or len(cvc) < 3:
+        warn("卡信息格式不完整，跳过收银台绑卡")
+        return False
+    step(f"收银台内绑卡（card-at-end）：****{num[-4:]}")
+    if not (
+        tap_text("Add card", "Add credit or debit card", "Добавить банковскую карту", "添加信用卡", "添加借记卡")
+    ):
+        warn("收银台未找到 Add card 入口")
+        return False
+    time.sleep(5)
+    # Play Store card form: first EditText is card number; typing 16 digits auto-reveals MM/YY & CVC.
+    edits = [n for n in nodes(ui_xml()) if "EditText" in n["cls"]]
+    if not edits:
+        warn("绑卡页未找到输入框")
+        return False
+    tap(edits[0]["x"], edits[0]["y"])
+    time.sleep(0.5)
+    slow_type(num, 0.05)
+    time.sleep(1.5)
+    edits = [n for n in nodes(ui_xml()) if "EditText" in n["cls"]]
+    if len(edits) >= 2:
+        tap(edits[1]["x"], edits[1]["y"])
+        time.sleep(0.4)
+        slow_type(exp[:4], 0.06)
+        time.sleep(0.8)
+    edits = [n for n in nodes(ui_xml()) if "EditText" in n["cls"]]
+    if len(edits) >= 3:
+        tap(edits[2]["x"], edits[2]["y"])
+        time.sleep(0.4)
+        slow_type(cvc, 0.06)
+        time.sleep(0.8)
+    if zip_code:
+        edits = [n for n in nodes(ui_xml()) if "EditText" in n["cls"]]
+        if len(edits) >= 4:
+            tap(edits[3]["x"], edits[3]["y"])
+            time.sleep(0.4)
+            slow_type(zip_code, 0.06)
+            time.sleep(0.6)
+    saved = (
+        tap_button_exact("Save", "Save card", "Сохранить", "保存")
+        or tap_text("Save card", "Save", "Сохранить", "保存")
+    )
+    if not saved:
+        warn("未找到 Save 按钮，请检查卡表单")
+        return False
+    time.sleep(8)
+    ok("收银台绑卡已提交，等待返回订阅确认页")
+    return True
+
+
+def confirm_zero(wait=45, password="", card=None) -> dict:
     """只在确认 0 元 / 免费试用时点「订阅」；任何非零应付金额一律不点"""
     step("检查收银台金额（只在 0 元时确认）")
     out = {"price": None, "confirmed": False, "ineligible": False,
-           "needs_password": False, "needs_payment_method": False, "text": ""}
+           "item_unavailable": False, "needs_password": False,
+           "needs_payment_method": False, "text": ""}
     _final_btns = ("订阅", "Subscribe", "Start free trial", "Подписаться", "Начать пробный период")
     _step1_btns = ("Buy", "Купить")
+    card_tried = False
     for _ in range(max(3, wait // 2)):
         text = screen_text()
         if not text:
@@ -1951,6 +2011,15 @@ def confirm_zero(wait=45, password="") -> dict:
             continue
         out["text"] = text[:600]
         low = text.lower()
+
+        if any(k in low for k in (
+            "not available for purchase", "item you requested is not available",
+            "无法购买您要买的商品", "товар недоступен для покупки",
+        )):
+            out["item_unavailable"] = True
+            warn("Play：无法购买您要买的商品（not available for purchase）")
+            tap_button_exact("知道了", "OK", "Got it", "Понятно")
+            return out
 
         if any(k in low for k in (
             "不符合免费试用条件", "not eligible", "ineligible",
@@ -1965,6 +2034,10 @@ def confirm_zero(wait=45, password="") -> dict:
             "add payment method", "add a payment method",
             "добавьте способ оплаты", "добавить способ оплаты", "添加付款方式",
         )):
+            if card and not card_tried:
+                card_tried = True
+                if add_card_in_checkout(card):
+                    continue
             out["needs_payment_method"] = True
             warn("Play：该账号未绑定付款方式（需要 Add card / PayPal 才能开启免费试用）")
             return out

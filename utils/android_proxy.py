@@ -257,9 +257,25 @@ def enable_android_proxy(
         "iptables -I OUTPUT -p udp --dport 443 -j DROP",
         timeout=15,
     )
-    logger.info("Android proxy enabled: country=%s via relay %s on %s", country.upper(), relay_addr, serial)
+
+    # Clear Play Store cache if finsky.xml has a different play-country cached (e.g. DE vs KZ).
+    cc_upper = country.strip().upper()[:2]
+    try:
+        chk = _adb(
+            "-s", serial, "shell",
+            "grep -i 'account-play-country' /data/data/com.android.vending/shared_prefs/finsky.xml 2>/dev/null || true",
+            timeout=15,
+        )
+        cached = re.findall(r">([A-Z]{2})<", chk.stdout or "")
+        if cached and any(c != cc_upper for c in cached):
+            logger.info("Play Store cached country %s != %s, clearing com.android.vending", cached, cc_upper)
+            _adb("-s", serial, "shell", "pm clear com.android.vending", timeout=20)
+    except Exception as exc:
+        logger.warning("Play country cache check skipped: %s", exc)
+
+    logger.info("Android proxy enabled: country=%s via relay %s on %s", cc_upper, relay_addr, serial)
     return {
-        "country": country.strip().lower()[:2],
+        "country": cc_upper.lower(),
         "relay": relay_addr,
         "serial": serial,
     }
