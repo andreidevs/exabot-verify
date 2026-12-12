@@ -191,7 +191,14 @@ def buy_offer(pid, sku, offer_id, wait):
     sc = sess.create_script(js)
     sc.on("message", on_msg)
     sc.load()
-    time.sleep(wait)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if res["launched"] is not None:
+            time.sleep(2)
+            break
+        if res["setup_code"] not in (None, 0):
+            break
+        time.sleep(1)
     try:
         sess.detach()
     except Exception:
@@ -295,6 +302,13 @@ def main():
     result["period"] = best.get("period")
     U.ok("selected: " + str(best.get("product")) + " / " + str(best.get("id"))
          + " (" + str(best.get("period")) + ")")
+
+    # Re-launch Google One before checkout: the scan PID may have died/restarted after detach.
+    pid = U.launch_app()
+    if not pid:
+        result["status"] = "launch_failed"
+        emit(result)
+        U._die("Google One did not restart before checkout")
 
     br = buy_offer(pid, best.get("product"), best.get("id"), max(a.wait, 60))
     launched = br.get("launched") or {}
