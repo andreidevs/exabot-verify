@@ -38,3 +38,6 @@ typing-extensions==4.12.2
 Faker==33.1.0
 uiautomator==1.0.2
 setuptools==75.8.0
+
+# Frida instrumentation for Android G1 scripts
+frida==17.31.1

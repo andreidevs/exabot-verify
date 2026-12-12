@@ -30,6 +30,7 @@ from handlers.verify_commands import (
     g1run_command,
     g1script_command,
     g1login_command,
+    g1promo_command,
     createsession_command,
     glogin_command,
     full_command,
@@ -240,9 +241,7 @@ def register_handlers(application: Application, db: Database) -> None:
     application.add_handler(CommandHandler("g1run", partial(g1run_command, db=db)))
     application.add_handler(CommandHandler("g1script", partial(g1script_command, db=db)))
     application.add_handler(CommandHandler("g1login", partial(g1login_command, db=db)))
-    g1login_command,
-    g1script_command,
-    g1login_command,
+    application.add_handler(CommandHandler("g1promo", partial(g1promo_command, db=db)))
     application.add_handler(CommandHandler("spoof", partial(spoof_command, db=db)))
     application.add_handler(CommandHandler("full", partial(full_command, db=db)))
     application.add_handler(CommandHandler("verify", partial(verify_command, db=db)))

@@ -319,6 +319,10 @@ docker run -d --name exabot-verify --env-file .env -v $(pwd)/logs:/app/logs exab
 /verify6 <url>      # ChatGPT Military verification
 /getV4Code <id>     # Fetch Bolt.new verification code
 /check <id>         # Check the status of any verification
+/g1                 # Google One free trial / SKU tools
+/g1run <acc>        # Login into Android emulator then run G1 stack script
+/g1promo <acc> [device] [--dry]  # Spoof device & activate $0 brand promo (Xiaomi/Pixel)
+/spoof [device|off] # Spoof Android device identity (SpoofingCollection)
 /history            # Show your recent verifications
 /help               # View help information
 ```
@@ -468,6 +472,41 @@ the payment flow.
 Use `/orders` (user) and `/paystats` (admin) to follow the order states:
 `pending → paid` or `pending → cancelled`, and `paid → refunded`.
 
+### 📱 Android Device Spoofing (`/spoof`) & Brand Promos (`/g1promo`)
+
+When running with the bundled `redroid` Android 11 container (`ANDROID_ADB_HOST`, default `android:5555`), the bot can spoof the device identity and activate $0 OEM Google One promo trials via Frida.
+
+#### Device Spoofing (`/spoof`)
+
+Profiles come from the `spoofing/` git submodule (`SpoofingCollection`, `spoofing/devices.json`):
+
+```bash
+git submodule update --init spoofing
+```
+
+- `/spoof` — list available profiles and show the current device identity (`ro.product.*`, `ro.build.*`)
+- `/spoof <name>` — apply a profile at runtime via `adb shell setprop` (e.g. `/spoof Xiaomi17ProMax` or `/spoof Pixel10ProXL`); original props are snapshotted once to `tmp/spoof-snapshot.json`
+- `/spoof off` — restore the snapshotted props and delete the snapshot
+- **`SPOOF_DEVICE`** in `.env` — optional profile auto-applied on every bot startup (redroid props are in-memory and reset when the Android container restarts)
+
+#### Brand Promo Activation (`/g1promo`)
+
+```
+/g1promo email:password:2fa_secret [device] [--dry]
+```
+
+End-to-end flow:
+
+1. Resolves `[device]` (or falls back to `SPOOF_DEVICE`) and applies the spoof profile via `/spoof`
+2. Logs the Google account into Android and Google Play Store (`uiautomator`), ensures Google One is installed, and runs `full_prep`
+3. Runs `g1-acq-plus/android-mumu-scripts/g1promo.py` over ADB + Frida (`frida==17.31.1` in `requirements.txt`):
+   - **Xiaomi / POCO / Redmi / BlackShark / Leitz** → scans 3-month pools (`g1.2tb.ai.3months_eft` + `.1`–`.30`) + `g1.2tb.ai.subs_variant`
+   - **Pixel** → scans 6-month pools (`g1.2tb.ai.6months_eft` + `.1`–`.26`) + `g1.2tb.ai.subs_variant`
+   - Picks the highest-scoring **$0** offer (brand match > duration > period > pool) and launches single-offer checkout gated by `confirm_zero()` so paid offers are never purchased
+   - Verifies the subscription expiry in Google Play's `library.db` before and after
+   - Pass `--dry` to scan eligible $0 offers without launching checkout
+4. **Remote Frida (`G1_FRIDA_REMOTE`)**: for networked redroid/ADB targets, `g1promo.py` automatically creates an `adb forward` tunnel to device port `27042` and sets `G1_FRIDA_REMOTE=127.0.0.1:<port>` (read by `ultra0_opt._frida_device()`). You can also set `G1_FRIDA_REMOTE=host:port` manually to connect directly to a remote `frida-server`; when unset, local USB Frida is used.
+
 ### Usage Flow
 
 1. Visit the corresponding service's verification page and start the verification process
@@ -559,6 +598,9 @@ ExaBot-verify/
 | `PAYMENT_STARS_PER_USD` | ❌ | Stars per 1 `PAYMENT_CURRENCY` for packages without an explicit `stars` price (default: `50`) |
 | `PAYMENT_INSTRUCTIONS` | ❌ | Payment details shown for the manual provider |
 | `PAYMENT_PACKAGES` | ❌ | JSON list of credit packages incl. optional `stars` prices (runtime `/setpackages` wins) |
+| `ANDROID_ADB_HOST` | ❌ | ADB target of the Android (`redroid`) container (default: `android:5555`) |
+| `SPOOF_DEVICE` | ❌ | Device profile from `spoofing/devices.json` auto-applied at bot startup (e.g. `Xiaomi17ProMax`, `Pixel10ProXL`) |
+| `G1_FRIDA_REMOTE` | ❌ | Optional `host:port` for remote `frida-server` (auto-configured via `adb forward` by `g1promo.py`) |
 
 ### Updating programId
 
