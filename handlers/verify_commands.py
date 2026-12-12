@@ -1057,19 +1057,14 @@ async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db:
     account = parse_account_line(raw)
     if not account:
         await update.message.reply_text(
-            "Format: email:password:2fa_secret
-"
-            "Example: name@gmail.com:password:BASE32SECRET"
+            "Format: email:password:2fa_secret\nExample: name@gmail.com:password:BASE32SECRET"
         )
         return
     code = totp_code(account["totp_secret"])
     proxy_session.remember_account(update.effective_user.id, account)
     await update.message.reply_text(
-        "Account saved for this session.
-"
-        "Email: " + account["email"] + "
-"
-        "2FA code now: " + code + "
-"
+        "Account saved for this session.\n"
+        "Email: " + account["email"] + "\n"
+        "2FA code now: " + code + "\n"
         "Password is not shown. Use it only for an account you own."
     )
