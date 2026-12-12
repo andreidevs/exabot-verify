@@ -116,21 +116,30 @@ services:
         max-file: "3"
 
 
+  # redroid: Android 11 in a container on the host kernel (binder), no QEMU/KVM.
+  # Rooted by default (adb root works), ADB on 5555 — same as before, so the bot
+  # needs no change. GApps/Play Store are not bundled; /g1run installs them via ADB.
   android:
-    image: budtmo/docker-android:emulator_11.0
+    image: redroid/redroid:11.0.0-latest
     container_name: exabot-android
     restart: unless-stopped
     privileged: true
-    devices:
-      - /dev/kvm
     ports:
-      - "6080:6080"   # noVNC
       - "5555:5555"   # ADB
-    environment:
-      - EMULATOR_DEVICE=Samsung Galaxy S10
-      - WEB_VNC=true
-    shm_size: "2gb"
-    # Requires KVM on the host. If KVM is unavailable the container will fail to start.
+    volumes:
+      - redroid_data:/data
+    command:
+      # gpu_mode=guest = software rendering (headless servers). Set to "host" if
+      # the host has a GPU and the device nodes are passed through.
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.redroid_width=720
+      - androidboot.redroid_height=1280
+      - androidboot.redroid_dpi=320
+    # Host kernel needs the binder modules (binder_linux with devices
+    # binder,hwbinder,vndbinder). Load once on the host, e.g.:
+    #   sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+    # No noVNC: view/control with scrcpy over `adb connect <host>:5555`.
 
 volumes:
   mysql_data:
+  redroid_data:
