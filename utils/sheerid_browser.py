@@ -240,19 +240,19 @@ IDENTITY_SCRIPT = r"""
     define('platform', () => navPlatform);
     define('language', () => 'en-US');
     define('languages', () => ['en-US', 'en']);
-    // plugins
+    define('hardwareConcurrency', () => 8);
+    define('deviceMemory', () => 8);
+    define('maxTouchPoints', () => 0);
+    define('vendor', () => 'Google Inc.');
+    // plugins: empty list is what a stock Chrome shows for PDF-only installs
     try {
-      Object.defineProperty(Navigator.prototype, 'plugins', {
-        get: () => [1, 2, 3, 4, 5],
-        configurable: true
-      });
+      const fakePlugins = { length: 0, item: () => null, namedItem: () => null, refresh: () => {} };
+      Object.defineProperty(Navigator.prototype, 'plugins', { get: () => fakePlugins, configurable: true });
+      Object.defineProperty(Navigator.prototype, 'mimeTypes', { get: () => fakePlugins, configurable: true });
     } catch (e) {}
-    // webdriver
+    // webdriver must be false, not undefined, on a real Chrome
     try {
-      Object.defineProperty(Navigator.prototype, 'webdriver', {
-        get: () => undefined,
-        configurable: true
-      });
+      Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
     } catch (e) {}
     // chrome.runtime
     if (!window.chrome) window.chrome = {};
@@ -263,8 +263,9 @@ IDENTITY_SCRIPT = r"""
     try {
       const getParameter = WebGLRenderingContext.prototype.getParameter;
       WebGLRenderingContext.prototype.getParameter = function (param) {
-        if (param === 37445) return 'Intel Inc.';
-        if (param === 37446) return 'Intel Iris OpenGL Engine';
+        // Typical Windows Chrome ANGLE renderer, not the Linux OpenGL one.
+        if (param === 37445) return 'Google Inc. (Intel)';
+        if (param === 37446) return 'ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)';
         return getParameter.call(this, param);
       };
     } catch (e) {}
@@ -366,10 +367,16 @@ class SheerIDBrowser:
             self._pw = sync_playwright().start()
             launch_kwargs = {
                 "headless": self.headless,
+                # Playwright adds --enable-automation by default. That flag is
+                # the main "controlled by automated software" tell.
+                "ignore_default_args": ["--enable-automation"],
                 "args": [
                     "--disable-blink-features=AutomationControlled",
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
+                    "--disable-infobars",
+                    "--start-maximized",
+                    "--lang=en-US",
                 ],
             }
             proxy_config = playwright_proxy(self.proxy)
