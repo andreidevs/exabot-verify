@@ -1470,7 +1470,7 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
 
     import subprocess
     import sys
-    from utils import android_spoof, g1_account_state
+    from utils import android_proxy, android_spoof, g1_account_state
     from utils.account_line import parse_account_line
     from utils.android_google_login import (
         DEFAULT_ADB_TARGET,
@@ -1492,6 +1492,7 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     pin_override = ""
     sku_override = ""
     offer_override = ""
+    country_override = ""
     positional = []
     idx = 0
     while idx < len(tokens):
@@ -1523,6 +1524,14 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
                 idx += 1
         elif low.startswith("--offer="):
             offer_override = tok.split("=", 1)[1]
+        elif low in ("--country", "--proxy"):
+            if idx + 1 < len(tokens):
+                country_override = tokens[idx + 1]
+                idx += 1
+        elif low.startswith("--country="):
+            country_override = tok.split("=", 1)[1]
+        elif low.startswith("--proxy="):
+            country_override = tok.split("=", 1)[1]
         elif not tok.startswith("-"):
             positional.append(tok)
         idx += 1
@@ -1530,11 +1539,12 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     account = parse_account_line(positional[0]) if positional else None
     if not account:
         await update.message.reply_text(
-            "Format: /g1promo email:password:2fa_secret [device] [--fast] [--dry] [--pin <pin>] [--force]\n"
-            "Example: /g1promo user@gmail.com:password:BASE32SECRET Xiaomi17ProMax --fast\n\n"
-            "Spoofs the Android device, logs into Google & Play Store, and activates a $0 Google One trial.\n"
-            "Flags: --fast (skip 32-SKU scan, jump straight to base 3m/6m offer), --dry (scan only), "
-            "--sku <sku> [--offer <id>], --pin <pin> (Play PIN override), --force (ignore used ledger)."
+            "Format: /g1promo email:password:2fa_secret [device] [--fast] [--country kz] [--dry] [--pin <pin>] [--force]\n"
+            "Example: /g1promo user@gmail.com:password:BASE32SECRET Xiaomi17ProMax --fast --country kz\n\n"
+            "Spoofs the Android device, optionally routes Android through Decodo residential proxy "
+            "(--country <cc>), logs into Google & Play Store, and activates a $0 Google One trial.\n"
+            "Flags: --fast (skip 32-SKU scan), --country <cc> (2-letter proxy country, e.g. kz/us/de), "
+            "--dry (scan only), --sku <sku> [--offer <id>], --pin <pin>, --force."
         )
         return
 
@@ -1563,118 +1573,140 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     mode_label = "dry scan" if dry else "live"
     prof_label = profile or "(current device)"
     purchase_password = pin_override or account.get("password") or ""
+    proxy_country = (country_override or os.environ.get("ANDROID_PROXY_COUNTRY") or "").strip().lower()
+    if proxy_country in ("off", "none", "direct"):
+        proxy_country = ""
 
     try:
         async with _android_device_guard(f"/g1promo ({account['email']})"):
-            status = await update.message.reply_text(
-                f"Starting /g1promo ({mode_label}) for {account['email']}\n"
-                f"Device: {prof_label} (family: {family})"
-            )
+            proxy_enabled = False
+            try:
+                status = await update.message.reply_text(
+                    f"Starting /g1promo ({mode_label}) for {account['email']}\n"
+                    f"Device: {prof_label} (family: {family})"
+                    + (f"\nProxy: Decodo ({proxy_country.upper()})" if proxy_country else "")
+                )
 
-            spoof_note = "Spoof: skipped (using current device identity)"
-            if profile:
-                await status.edit_text(f"[1/4] Applying spoof profile {profile}...")
+                proxy_note = ""
+                if proxy_country:
+                    await status.edit_text(f"Setting up Android residential proxy ({proxy_country.upper()})...")
+                    try:
+                        pr = await asyncio.to_thread(android_proxy.enable_android_proxy, proxy_country)
+                        proxy_enabled = True
+                        proxy_note = f"Proxy: {pr['country'].upper()} via {pr['relay']}\n"
+                    except Exception as exc:
+                        await status.edit_text("Android proxy setup failed: " + str(exc))
+                        return
+
+                spoof_note = "Spoof: skipped (using current device identity)"
+                if profile:
+                    await status.edit_text(proxy_note + f"[1/4] Applying spoof profile {profile}...")
+                    try:
+                        spoof_res = await asyncio.to_thread(android_spoof.apply_profile, profile)
+                    except Exception as exc:
+                        await status.edit_text("Spoof failed: " + str(exc))
+                        return
+                    spoof_note = (
+                        f"Spoof: {spoof_res.get('title', profile)} "
+                        f"({spoof_res.get('applied', 0)}/{spoof_res.get('total', 0)} props)"
+                    )
+                    if not spoof_res.get("ok"):
+                        spoof_note += " [partial]"
+
+                await status.edit_text(
+                    proxy_note + spoof_note + f"\n[2/4] Logging into Android & Play Store as {account['email']}..."
+                )
                 try:
-                    spoof_res = await asyncio.to_thread(android_spoof.apply_profile, profile)
-                except Exception as exc:
-                    await status.edit_text("Spoof failed: " + str(exc))
-                    return
-                spoof_note = (
-                    f"Spoof: {spoof_res.get('title', profile)} "
-                    f"({spoof_res.get('applied', 0)}/{spoof_res.get('total', 0)} props)"
-                )
-                if not spoof_res.get("ok"):
-                    spoof_note += " [partial]"
-
-            await status.edit_text(
-                spoof_note + f"\n[2/4] Logging into Android & Play Store as {account['email']}..."
-            )
-            try:
-                login_result = await asyncio.to_thread(
-                    android_login,
-                    account["email"],
-                    account["password"],
-                    account.get("totp_secret") or "",
-                )
-                ps_status = await asyncio.to_thread(ensure_play_store)
-                await asyncio.to_thread(
-                    login_play_store,
-                    account["email"],
-                    account["password"],
-                    account.get("totp_secret") or "",
-                )
-            except Exception as exc:
-                await status.edit_text("Android login failed: " + str(exc))
-                return
-
-            await status.edit_text(
-                spoof_note + "\nLogin: " + str(login_result) + "\n" + str(ps_status) + "\n[3/4] Preparing Google One & Play Store..."
-            )
-            try:
-                app_status = await asyncio.to_thread(ensure_google_one)
-                prep = await asyncio.to_thread(full_prep)
-            except Exception as exc:
-                await status.edit_text("Android prep failed: " + str(exc))
-                return
-
-            script_dir = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts"
-            )
-            script = os.path.join(script_dir, "g1promo.py")
-            if not os.path.isfile(script):
-                await status.edit_text("Script not found: " + script)
-                return
-
-            serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
-            cmd = [sys.executable, script, "--family", family, "--wait", "60" if (fast or sku_override) else "120"]
-            if serial:
-                cmd.extend(["--serial", serial])
-            if dry:
-                cmd.append("--dry")
-            if fast:
-                cmd.append("--fast")
-            if sku_override:
-                cmd.extend(["--sku", sku_override])
-            if offer_override:
-                cmd.extend(["--offer", offer_override])
-
-            sub_env = dict(os.environ)
-            if purchase_password:
-                sub_env["G1_PURCHASE_PASSWORD"] = purchase_password
-
-            await status.edit_text(
-                f"{spoof_note}\n{app_status}\n{prep}\n"
-                f"[4/4] Running g1promo.py (family={family}, {mode_label})..."
-            )
-
-            def _run():
-                proc = subprocess.run(
-                    cmd,
-                    cwd=script_dir,
-                    env=sub_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=900,
-                )
-                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-                return proc.returncode, out
-
-            try:
-                code, output = await asyncio.to_thread(_run)
-            except Exception as exc:
-                await status.edit_text("Promo script failed: " + str(exc))
-                return
-
-            parsed = _parse_promo_result(output)
-            if parsed:
-                try:
-                    g1_account_state.record_account_result(
-                        account["email"], parsed, profile=profile, mode="promo"
+                    login_result = await asyncio.to_thread(
+                        android_login,
+                        account["email"],
+                        account["password"],
+                        account.get("totp_secret") or "",
+                    )
+                    ps_status = await asyncio.to_thread(ensure_play_store)
+                    await asyncio.to_thread(
+                        login_play_store,
+                        account["email"],
+                        account["password"],
+                        account.get("totp_secret") or "",
                     )
                 except Exception as exc:
-                    logger.warning("Failed to persist g1promo account state: %s", exc)
+                    await status.edit_text("Android login failed: " + str(exc))
+                    return
 
-            await status.edit_text(_format_promo_output(code, output, profile=profile))
+                await status.edit_text(
+                    proxy_note + spoof_note + "\nLogin: " + str(login_result) + "\n" + str(ps_status) + "\n[3/4] Preparing Google One & Play Store..."
+                )
+                try:
+                    app_status = await asyncio.to_thread(ensure_google_one)
+                    prep = await asyncio.to_thread(full_prep)
+                except Exception as exc:
+                    await status.edit_text("Android prep failed: " + str(exc))
+                    return
+
+                script_dir = os.path.join(
+                    os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts"
+                )
+                script = os.path.join(script_dir, "g1promo.py")
+                if not os.path.isfile(script):
+                    await status.edit_text("Script not found: " + script)
+                    return
+
+                serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+                cmd = [sys.executable, script, "--family", family, "--wait", "60" if (fast or sku_override) else "120"]
+                if serial:
+                    cmd.extend(["--serial", serial])
+                if dry:
+                    cmd.append("--dry")
+                if fast:
+                    cmd.append("--fast")
+                if sku_override:
+                    cmd.extend(["--sku", sku_override])
+                if offer_override:
+                    cmd.extend(["--offer", offer_override])
+
+                sub_env = dict(os.environ)
+                if purchase_password:
+                    sub_env["G1_PURCHASE_PASSWORD"] = purchase_password
+                if proxy_enabled:
+                    sub_env["G1_KEEP_PROXY"] = "1"
+
+                await status.edit_text(
+                    f"{proxy_note}{spoof_note}\n{app_status}\n{prep}\n"
+                    f"[4/4] Running g1promo.py (family={family}, {mode_label})..."
+                )
+
+                def _run():
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=script_dir,
+                        env=sub_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=900,
+                    )
+                    out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                    return proc.returncode, out
+
+                try:
+                    code, output = await asyncio.to_thread(_run)
+                except Exception as exc:
+                    await status.edit_text("Promo script failed: " + str(exc))
+                    return
+
+                parsed = _parse_promo_result(output)
+                if parsed:
+                    try:
+                        g1_account_state.record_account_result(
+                            account["email"], parsed, profile=profile, mode="promo"
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to persist g1promo account state: %s", exc)
+
+                await status.edit_text(_format_promo_output(code, output, profile=profile))
+            finally:
+                if proxy_enabled:
+                    await asyncio.to_thread(android_proxy.disable_android_proxy)
     except _AndroidDeviceBusy as busy:
         await update.message.reply_text(
             f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."

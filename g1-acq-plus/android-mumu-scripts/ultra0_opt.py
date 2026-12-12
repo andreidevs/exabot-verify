@@ -457,7 +457,11 @@ def ensure_root():
 
 
 def ensure_network():
-    """清掉设备代理、停掉会劫持 Play 网络的 VPN 类应用"""
+    """清掉设备代理、停掉会劫持 Play 网络的 VPN 类应用（除非 G1_KEEP_PROXY=1）"""
+    if os.environ.get("G1_KEEP_PROXY", "").strip() == "1":
+        proxy = sh("shell", "settings get global http_proxy")
+        ok(f"保留设备代理（G1_KEEP_PROXY=1）：{proxy}")
+        return
     try:
         proxy = sh("shell", "settings get global http_proxy")
         if proxy and proxy not in ("null", ":0"):

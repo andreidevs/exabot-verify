@@ -32,7 +32,7 @@ from handlers.verify_commands import (
 )
 from telegram.ext import Application
 from tests.test_android_spoof import FakeAdb, FakeResult, _patched_module
-from utils import android_spoof, g1_account_state
+from utils import android_proxy, android_spoof, g1_account_state
 
 
 FIXTURE_PROFILES = {
@@ -663,6 +663,45 @@ class G1PromoCommandTests(unittest.TestCase):
         self.assertIn("--fast", cmd)
         self.assertEqual(cmd[cmd.index("--wait") + 1], "60")
         self.assertIn("promo activated", u.message.edits[-1].lower())
+
+    def test_country_proxy_enables_relay_sets_keep_proxy_and_cleans_up(self):
+        # URL builder for Decodo
+        url = android_proxy.build_country_proxy_url(
+            "kz",
+            base_proxy="http://spuser123:secretpw@gate.decodo.com:7000",
+            session_id="abcdef0123456789",
+        )
+        self.assertIn("user-spuser123-country-kz-session-abcdef0123456789-sessionduration-10:secretpw@gate.decodo.com:7000", url)
+
+        # Auth header injection
+        injected = android_proxy._inject_proxy_auth(
+            b"CONNECT play.google.com:443 HTTP/1.1\r\nHost: play.google.com:443",
+            "Basic dXNlcjpwYXNz",
+        )
+        self.assertIn(b"Proxy-Authorization: Basic dXNlcjpwYXNz", injected)
+
+        # Handler wires --country kz -> enable_android_proxy -> G1_KEEP_PROXY=1 -> disable_android_proxy
+        u, ctx = self._update(["user@gmail.com:pass123:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--fast", "--country", "kz"])
+        sub_out = (
+            'G1PROMO_RESULT={"family":"xiaomi","status":"subscribed","sku":"g1.2tb.ai.3months_eft",'
+            '"offer_id":"eft-3months","period":"P3M","zero_offers":1,'
+            '"expiry_before":null,"expiry_after":"2027-03-12"}\n'
+        )
+        with mock.patch.object(
+            android_proxy,
+            "enable_android_proxy",
+            return_value={"country": "kz", "relay": "172.18.0.3:18080", "serial": "fake:5555"},
+        ) as m_en, \
+             mock.patch.object(android_proxy, "disable_android_proxy") as m_dis, \
+             mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=sub_out, returncode=0)) as m_sub:
+            asyncio.run(g1promo_command(u, ctx, db=None))
+        m_en.assert_called_once_with("kz")
+        self.assertEqual(m_sub.call_args[1]["env"].get("G1_KEEP_PROXY"), "1")
+        m_dis.assert_called_once()
 
     def test_bot_registers_g1promo_and_spoof(self):
         app = Application.builder().token("123456:TEST-TOKEN").build()
