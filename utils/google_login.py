@@ -90,3 +90,37 @@ def _maybe_solve_captcha(page, solver) -> None:
         logger.info("Google captcha token written")
     except Exception as exc:
         logger.info("Google captcha step skipped: %s", exc)
+
+
+OFFER_URL = "https://one.google.com/ai-student"
+
+
+def capture_offer_url(page) -> str:
+    """Open the student offer and return the SheerID URL it redirects to."""
+    page.goto(OFFER_URL, wait_until="domcontentloaded", timeout=90000)
+    human_pause(1.5, 2.5)
+    for selector in (
+        'a[href*="sheerid.com"]',
+        'button:has-text("Verify")',
+        'button:has-text("Continue")',
+        'a:has-text("Verify")',
+        'a:has-text("Continue")',
+    ):
+        try:
+            loc = page.locator(selector).first
+            if loc.is_visible(timeout=2000):
+                loc.click()
+                break
+        except Exception:
+            continue
+    page.wait_for_timeout(4000)
+    url = page.url or ""
+    if "sheerid.com" in url:
+        return url
+    try:
+        href = page.locator('a[href*="sheerid.com"]').first.get_attribute("href")
+        if href:
+            return href
+    except Exception:
+        pass
+    return url

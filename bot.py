@@ -28,6 +28,7 @@ from handlers.user_commands import (
 from handlers.verify_commands import (
     createsession_command,
     glogin_command,
+    full_command,
     verify_command,
     verify2_command,
     verify3_command,
@@ -218,6 +219,7 @@ def register_handlers(application: Application, db: Database) -> None:
     # Verification commands
     application.add_handler(CommandHandler("createsession", partial(createsession_command, db=db)))
     application.add_handler(CommandHandler("glogin", partial(glogin_command, db=db)))
+    application.add_handler(CommandHandler("full", partial(full_command, db=db)))
     application.add_handler(CommandHandler("verify", partial(verify_command, db=db)))
     application.add_handler(CommandHandler("verify2", partial(verify2_command, db=db)))
     application.add_handler(CommandHandler("verify3", partial(verify3_command, db=db)))

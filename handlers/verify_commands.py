@@ -1102,3 +1102,65 @@ async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db:
     await status.edit_text(
         "Google login: " + result + "\n" + url + "\nNow send the SheerID link with /verify."
     )
+
+
+async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Login to Google, grab the SheerID link and run /verify."""
+    if await reject_group_command(update):
+        return
+    raw = " ".join(context.args or []).strip()
+    from utils.account_line import parse_account_line
+    from utils import proxy_session
+    from utils.google_login import login_google, capture_offer_url
+    from utils.sheerid_browser import SheerIDBrowser
+    from utils.captcha_solver import CaptchaSolver
+
+    account = parse_account_line(raw)
+    if not account:
+        await update.message.reply_text(
+            "Format: /full email:password:2fa_secret"
+        )
+        return
+    proxy_session.remember_account(update.effective_user.id, account)
+    sticky = proxy_session.get_session(update.effective_user.id)
+    if not sticky:
+        sticky, _, _ = await asyncio.to_thread(
+            proxy_session.create_clean_session, update.effective_user.id, ""
+        )
+    status = await update.message.reply_text("Logging in and opening the student offer...")
+
+    def _grab():
+        browser = SheerIDBrowser(
+            verification_id="",
+            url="https://accounts.google.com/",
+            headless=False,
+            proxy=sticky.get("proxy") or "",
+        )
+        browser.open()
+        try:
+            solver = CaptchaSolver()
+        except Exception:
+            solver = None
+        login_google(
+            browser.page,
+            account["email"],
+            account["password"],
+            account["totp_secret"],
+            solver,
+        )
+        return capture_offer_url(browser.page)
+
+    try:
+        offer = await asyncio.to_thread(_grab)
+    except Exception as exc:
+        await status.edit_text("Full path failed: " + str(exc))
+        return
+    if "sheerid.com" not in (offer or ""):
+        await status.edit_text("Logged in, but SheerID link was not found.\nLast URL: " + (offer or ""))
+        return
+    context.args = [offer]
+    await status.edit_text("SheerID link captured. Starting verification...")
+    await _handle_standard_verification(
+        update, context, db, OneVerifier, "/verify", "gemini_one_pro", "Gemini One Pro",
+        OneVerifier.parse_verification_id,
+    )
