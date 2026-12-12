@@ -453,8 +453,15 @@ class SheerIDBrowser:
                     "--disable-infobars",
                     "--start-maximized",
                     "--lang=en-US",
+                    "--disable-features=IsolateOrigins,site-per-process",
+                    "--disable-site-isolation-trials",
                 ],
             }
+            # Prefer real Chrome if installed — Google rejects pure Chromium more often.
+            try:
+                launch_kwargs["channel"] = "chrome"
+            except Exception:
+                pass
             proxy_config = playwright_proxy(self.proxy)
             if proxy_config:
                 launch_kwargs["proxy"] = proxy_config

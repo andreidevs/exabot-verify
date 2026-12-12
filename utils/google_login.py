@@ -29,11 +29,13 @@ def login_google(page, email: str, password: str, totp_secret: str, solver=None)
     # Wait for password field or challenge
     password_ok = False
     for _ in range(8):
+        url = page.url or ""
+        if "/signin/rejected" in url or "rejected" in url:
+            return "google rejected the browser (anti-bot). Try a different proxy or residential IP."
         if _type_first(page, 'input[type="password"], input[name="Passwd"]', password, timeout=3000):
             password_ok = True
             break
         # Check for captcha / challenge
-        url = page.url or ""
         if "challenge" in url or "captcha" in url.lower():
             _maybe_solve_captcha(page, solver)
             human_pause(1.0, 1.5)
