@@ -106,6 +106,7 @@ services:
     # 日志持久化
     volumes:
       - ./logs:/app/logs
+      - ./apks:/app/apks
 
     # 日志配置
     logging:
