@@ -77,6 +77,7 @@ def get_help_message(is_admin: bool = False) -> str:
         "/use <key> — redeem a code\n"
         "/buy [package] — credit packages\n"
         "/orders — your payment orders\n"
+        "/g1 — Google One free trial / SKU tools (Shadowrocket)\n"
         "\n🎓 VERIFICATIONS\n"
         f"/verify <url> — Gemini One Pro (-{VERIFY_COST})\n"
         f"/verify2 <url> — ChatGPT Teacher K12 (-{VERIFY_COST})\n"

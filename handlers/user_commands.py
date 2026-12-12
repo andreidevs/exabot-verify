@@ -242,3 +242,23 @@ async def use_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Da
             f"Credits added: {result}\n"
             f"Current balance: {user['balance']}"
         )
+
+
+async def g1_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Handle /g1 command - Google One free trial / SKU tools."""
+    if await reject_group_command(update):
+        return
+
+    text = (
+        "🔥 Google One / Gemini SKU tools (G1 ACQ Plus)\n\n"
+        "iOS (Shadowrocket):\n"
+        "1. Add this module:\n"
+        "https://raw.githubusercontent.com/andreidevs/exabot-verify/main/g1-acq-plus/g1-acq-v8.sgmodule\n\n"
+        "2. Enable HTTPS decryption, install & trust the certificate.\n"
+        "3. Open https://one.google.com/g1-sku-report to switch SKUs.\n"
+        "4. Use Turkey Apple ID for the ~3x discount Ultra plans (check status).\n\n"
+        "Android: use MuMu emulator + scripts from the original repo or the files in this project's g1-acq-plus/.\n\n"
+        "⚠️ Ultra methods are currently blocked according to the source (Dec 2026). Check for updates.\n"
+        "Full docs: https://github.com/Dgkncn/g1-acq-plus"
+    )
+    await update.message.reply_text(text)

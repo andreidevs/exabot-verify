@@ -16,6 +16,7 @@ from telegram.request import HTTPXRequest
 from config import BOT_TOKEN
 from database_mysql import Database
 from handlers.user_commands import (
+    g1_command,
     start_command,
     about_command,
     help_command,
@@ -213,6 +214,7 @@ def register_handlers(application: Application, db: Database) -> None:
     application.add_handler(CommandHandler("invite", partial(invite_command, db=db)))
     application.add_handler(CommandHandler("use", partial(use_command, db=db)))
     application.add_handler(CommandHandler("history", partial(history_command, db=db)))
+    application.add_handler(CommandHandler("g1", partial(g1_command, db=db)))
     application.add_handler(CommandHandler("buy", partial(buy_command, db=db)))
     application.add_handler(CommandHandler("orders", partial(orders_command, db=db)))
 
