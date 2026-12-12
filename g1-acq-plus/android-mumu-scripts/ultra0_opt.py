@@ -871,28 +871,38 @@ def switch_play(email) -> bool:
 
 
 # ---------- 启动应用 ----------
+def _first_pid(raw: str) -> int:
+    for tok in (raw or "").strip().split():
+        if tok.isdigit():
+            return int(tok)
+    return 0
+
+
 def launch_app() -> int:
+    # Close any lingering Play billing sheet sitting on top of the Google One task,
+    # otherwise `am start` delivers the intent to the old sheet without starting PKG.
+    sh("shell", "am force-stop com.android.vending")
     sh("shell", f"am force-stop {PKG}")
     time.sleep(1)
     sh("shell", f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
     for _ in range(12):
         time.sleep(1)
-        pid = sh("shell", f"pidof {PKG}")
-        if pid.strip().isdigit():
+        pid = _first_pid(sh("shell", f"pidof {PKG}"))
+        if pid:
             time.sleep(2)
-            return int(pid)
+            return pid
     # MuMu / Android 15 上 monkey 经常静默失败（只打印 args 不启动），
     # 退回到直接 am start 解析出来的 LauncherActivity
     note("monkey 没拉起 app，改用 am start")
     for act in ("com.google.android.apps.subscriptions.red/.LauncherActivity",
                 "com.google.android.apps.subscriptions.red/.MainActivity"):
-        sh("shell", f"am start -n {act}")
+        sh("shell", f"am start --activity-clear-task -n {act}")
         for _ in range(10):
             time.sleep(1)
-            pid = sh("shell", f"pidof {PKG}")
-            if pid.strip().isdigit():
+            pid = _first_pid(sh("shell", f"pidof {PKG}"))
+            if pid:
                 time.sleep(2)
-                return int(pid)
+                return pid
     return 0
 
 
