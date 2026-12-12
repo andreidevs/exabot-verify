@@ -540,12 +540,14 @@ def ensure_module_apk():
 
 # ---------- UI ----------
 def ui_xml() -> str:
-    for _ in range(3):
+    for attempt in range(3):
         try:
-            sh("shell", "uiautomator dump /sdcard/ui.xml", timeout=30)
-            xml = sh("shell", "cat /sdcard/ui.xml", timeout=30)
+            sh("shell", "rm -f /sdcard/ui.xml && uiautomator dump /sdcard/ui.xml", timeout=30)
+            xml = sh("shell", "cat /sdcard/ui.xml 2>/dev/null || true", timeout=30)
             if "<hierarchy" in xml:
                 return xml
+            if attempt == 0:
+                sh("shell", "am force-stop com.github.uiautomator.test; am force-stop com.github.uiautomator", timeout=15)
         except Exception:
             pass
         alive()
@@ -1925,7 +1927,7 @@ def confirm_zero(wait=45, password="") -> dict:
     """只在确认 0 元 / 免费试用时点「订阅」；任何非零应付金额一律不点"""
     step("检查收银台金额（只在 0 元时确认）")
     out = {"price": None, "confirmed": False, "ineligible": False,
-           "needs_password": False, "text": ""}
+           "needs_password": False, "needs_payment_method": False, "text": ""}
     _sub_btns = ("订阅", "Subscribe", "Start free trial", "Подписаться", "Начать пробный период")
     for _ in range(max(3, wait // 2)):
         text = screen_text()
@@ -1942,6 +1944,14 @@ def confirm_zero(wait=45, password="") -> dict:
             out["ineligible"] = True
             warn("Play：该账号不符合免费试用条件")
             tap_button_exact("知道了", "OK", "Got it", "Понятно")
+            return out
+
+        if any(k in low for k in (
+            "add payment method", "add a payment method",
+            "добавьте способ оплаты", "добавить способ оплаты", "添加付款方式",
+        )):
+            out["needs_payment_method"] = True
+            warn("Play：该账号未绑定付款方式（需要 Add card / PayPal 才能开启免费试用）")
             return out
 
         pw_prompt = (

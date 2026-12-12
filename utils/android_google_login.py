@@ -436,6 +436,21 @@ def ensure_play_store_account(max_steps: int = 6) -> str:
     return f"Play Store prep taps: {tapped}"
 
 
+def stop_uiautomator(serial: Optional[str] = None) -> None:
+    """Останавливает фоновый uiautomator-сервер, чтобы он не блокировал `uiautomator dump` в Frida-скриптах."""
+    ser = serial or ensure_adb_connected()
+    if not ser:
+        return
+    try:
+        _adb(
+            "-s", ser, "shell",
+            "am force-stop com.github.uiautomator.test; am force-stop com.github.uiautomator",
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 def full_prep() -> str:
     """Открывает Play Store, затем запускает Google One и проходит его онбординг."""
     serial = ensure_adb_connected()
@@ -443,6 +458,7 @@ def full_prep() -> str:
     play_res = ensure_play_store_account(max_steps=8)
     g1_res = skip_google_one_onboarding(max_steps=12)
     _adb(*adb_prefix, "shell", "am", "broadcast", "-a", "android.intent.action.ACCOUNT_SYNC")
+    stop_uiautomator(serial)
     return f"{play_res}; {g1_res}"
 
 

@@ -256,6 +256,18 @@ class G1PromoScriptTests(unittest.TestCase):
             self.assertFalse(res["confirmed"])
             m_tap.assert_not_called()
 
+        # Add payment method prompt -> flagged cleanly without tapping Subscribe
+        with mock.patch.object(
+            ultra0_opt,
+            "screen_text",
+            return_value="Add payment method to your Google Account to start your trial. Add card. Add PayPal.",
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["needs_payment_method"])
+            self.assertFalse(res["confirmed"])
+            m_tap.assert_not_called()
+
         # Ineligible account in RU -> marked ineligible, not confirmed
         with mock.patch.object(
             ultra0_opt, "screen_text", return_value="Предложение недоступно для этого аккаунта"

@@ -347,7 +347,14 @@ def main():
     z = U.confirm_zero(wait=60, password=purchase_password)
     result["confirmed"] = bool(z.get("confirmed"))
     if not z.get("confirmed"):
-        result["status"] = "not_confirmed"
+        if z.get("needs_payment_method"):
+            result["status"] = "needs_payment_method"
+        elif z.get("ineligible"):
+            result["status"] = "ineligible"
+        elif z.get("needs_password"):
+            result["status"] = "needs_password"
+        else:
+            result["status"] = "not_confirmed"
         U.tap_button_exact("知道了", "OK", "Got it", "取消", "Cancel", "Отмена", "Понятно")
         emit(result)
         return 1
