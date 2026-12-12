@@ -271,11 +271,44 @@ IDENTITY_SCRIPT = r"""
     try {
       Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false, configurable: true });
     } catch (e) {}
-    // chrome.runtime
+    // chrome object closer to a normal desktop Chrome
     if (!window.chrome) window.chrome = {};
     if (!window.chrome.runtime) {
       window.chrome.runtime = { connect: function(){}, sendMessage: function(){} };
     }
+    if (!window.chrome.app) window.chrome.app = { isInstalled: false };
+    if (!window.chrome.csi) window.chrome.csi = function() { return {}; };
+    if (!window.chrome.loadTimes) window.chrome.loadTimes = function() { return {}; };
+    // screen matches the chosen window, minus a normal taskbar
+    try {
+      const w = (window.__deviceProfile && window.__deviceProfile.w) || screen.width || 1920;
+      const h = (window.__deviceProfile && window.__deviceProfile.h) || screen.height || 1080;
+      Object.defineProperty(screen, 'width', { get: () => w });
+      Object.defineProperty(screen, 'height', { get: () => h });
+      Object.defineProperty(screen, 'availWidth', { get: () => w });
+      Object.defineProperty(screen, 'availHeight', { get: () => h - 40 });
+      Object.defineProperty(screen, 'colorDepth', { get: () => 24 });
+      Object.defineProperty(screen, 'pixelDepth', { get: () => 24 });
+    } catch (e) {}
+    // notifications permission looks like a fresh profile
+    try {
+      const perms = navigator.permissions;
+      if (perms && perms.query) {
+        const orig = perms.query.bind(perms);
+        perms.query = (params) => {
+          if (params && params.name === 'notifications') {
+            return Promise.resolve({ state: 'prompt', onchange: null });
+          }
+          return orig(params);
+        };
+      }
+    } catch (e) {}
+    // drop Playwright CDC leftovers if present
+    try {
+      for (const key of Object.keys(window)) {
+        if (key.indexOf('cdc_') === 0) delete window[key];
+      }
+    } catch (e) {}
     // WebGL
     try {
       const getParameter = WebGLRenderingContext.prototype.getParameter;
