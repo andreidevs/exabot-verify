@@ -257,8 +257,12 @@ async def g1_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Dat
         "2. Enable HTTPS decryption, install & trust the certificate.\n"
         "3. Open https://one.google.com/g1-sku-report to switch SKUs.\n"
         "4. Use Turkey Apple ID for the ~3x discount Ultra plans (check status).\n\n"
-        "Android: use MuMu emulator + scripts from the original repo or the files in this project's g1-acq-plus/.\n\n"
-        "⚠️ Ultra methods are currently blocked according to the source (Dec 2026). Check for updates.\n"
+        "Android (MuMu + Frida):\n"
+        "Scripts are in g1-acq-plus/android-mumu-scripts/\n"
+        "- Need MuMu 12 (Root) + Frida 16.x + adb\n"
+        "- Run 启动菜单.bat or python g1menu.py\n"
+        "- Or python g1stack.py --batch for Pro free trials\n\n"
+        "⚠️ Ultra methods currently blocked (Dec 2026). Check original repo.\n"
         "Full docs: https://github.com/Dgkncn/g1-acq-plus"
     )
     await update.message.reply_text(text)
