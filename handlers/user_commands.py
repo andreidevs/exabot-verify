@@ -257,7 +257,7 @@ async def g1_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Dat
         "2. Enable HTTPS decryption, install & trust the certificate.\n"
         "3. Open https://one.google.com/g1-sku-report to switch SKUs.\n"
         "4. Use Turkey Apple ID for the ~3x discount Ultra plans (check status).\n\n"
-        "Android (MuMu + Frida):\n"
+        "Android (MuMu + Frida):\n/g1run email:password:2fa — login then auto-run the stack script\n"
         "Scripts are in g1-acq-plus/android-mumu-scripts/\n"
         "- Need MuMu 12 (Root) + Frida 16.x + adb\n"
         "- Run 启动菜单.bat or python g1menu.py\n"
