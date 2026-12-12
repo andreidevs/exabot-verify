@@ -100,6 +100,9 @@ services:
       - PAYMENT_INSTRUCTIONS=${PAYMENT_INSTRUCTIONS:-}
       - PAYMENT_PACKAGES=${PAYMENT_PACKAGES:-}
 
+      # Хост ADB для контейнера Android-эмулятора
+      - ANDROID_ADB_HOST=${ANDROID_ADB_HOST:-android:5555}
+
     # 日志持久化
     volumes:
       - ./logs:/app/logs

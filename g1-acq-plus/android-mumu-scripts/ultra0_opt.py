@@ -193,6 +193,14 @@ def reconnect() -> list:
     saved = SERIAL
     SERIAL = None          # 临时清空，让 connect 不带 -s
     try:
+        docker_target = os.environ.get("ANDROID_ADB_HOST", "android:5555").strip()
+        if docker_target:
+            try:
+                out = sh("connect", docker_target, timeout=10)
+                if "connected" in (out or ""):
+                    note(f"Подключено к {docker_target}")
+            except Exception:
+                pass
         for port in EMULATOR_PORTS:
             try:
                 out = sh("connect", f"127.0.0.1:{port}", timeout=10)

@@ -3,11 +3,14 @@
 Adapted from https://github.com/aristeia/GoogleAccountSignInScript
 """
 import logging
+import os
 import subprocess
 import time
-from typing import Optional
+from typing import List, Optional
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ADB_TARGET = os.environ.get("ANDROID_ADB_HOST", "android:5555").strip()
 
 try:
     from uiautomator import Device, JsonRPCError
@@ -20,25 +23,73 @@ def _adb(*args, timeout=30):
     return subprocess.run(["adb"] + list(args), capture_output=True, text=True, timeout=timeout)
 
 
-def wait_for_boot(timeout=180) -> bool:
+def _list_online_devices() -> List[str]:
+    """Возвращает список serial подключённых ADB-устройств в состоянии device."""
+    r = _adb("devices", timeout=15)
+    devices: List[str] = []
+    for line in (r.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devices.append(parts[0])
+    return devices
+
+
+def ensure_adb_connected(target: Optional[str] = None, timeout: int = 15) -> Optional[str]:
+    """Запускает ADB-сервер и подключается к целевому эмулятору, если устройств нет."""
+    adb_target = (target or os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+    try:
+        _adb("start-server", timeout=timeout)
+    except Exception as exc:
+        logger.warning("Не удалось запустить adb start-server: %s", exc)
+
+    devices = _list_online_devices()
+    if adb_target and adb_target in devices:
+        return adb_target
+    if devices:
+        return devices[0]
+
+    if adb_target:
+        try:
+            r = _adb("connect", adb_target, timeout=timeout)
+            logger.info("ADB connect %s -> %s", adb_target, (r.stdout or r.stderr or "").strip())
+        except Exception as exc:
+            logger.warning("Ошибка adb connect %s: %s", adb_target, exc)
+        devices = _list_online_devices()
+        if adb_target in devices:
+            return adb_target
+        if devices:
+            return devices[0]
+
+    return None
+
+
+def wait_for_boot(timeout=180, target: Optional[str] = None) -> bool:
     start = time.time()
     while time.time() - start < timeout:
-        r = _adb("shell", "getprop", "sys.boot_completed")
-        if r.stdout.strip() == "1":
-            return True
+        serial = ensure_adb_connected(target=target)
+        if serial:
+            r = _adb("-s", serial, "shell", "getprop", "sys.boot_completed")
+            if r.stdout.strip() == "1":
+                return True
         time.sleep(3)
     return False
 
 
 class AndroidGoogleLogin:
-    def __init__(self):
+    def __init__(self, serial: Optional[str] = None):
         if Device is None:
             raise RuntimeError("uiautomator package not installed")
-        self.d = Device()
+        self.serial = ensure_adb_connected(target=serial)
+        self.d = Device(self.serial) if self.serial else Device()
         try:
             self.d.orientation = "n"
         except Exception:
             pass
+
+    def _adb_device(self, *args, timeout=30):
+        if self.serial:
+            return _adb("-s", self.serial, *args, timeout=timeout)
+        return _adb(*args, timeout=timeout)
 
     def _click_if_exists(self, **kwargs) -> bool:
         el = self.d(**kwargs)
@@ -49,11 +100,13 @@ class AndroidGoogleLogin:
 
     def login(self, email: str, password: str, totp_secret: str = "") -> str:
         """Perform Google sign-in. Returns a short status string."""
-        if not wait_for_boot():
+        if not wait_for_boot(target=self.serial):
             return "emulator not ready"
+        if not self.serial:
+            self.serial = ensure_adb_connected()
 
-        # Open Add Account
-        _adb("shell", "am", "start", "-a", "android.settings.ADD_ACCOUNT_SETTINGS")
+        # Открыть экран добавления аккаунта
+        self._adb_device("shell", "am", "start", "-a", "android.settings.ADD_ACCOUNT_SETTINGS")
         time.sleep(3)
 
         # Tap Google

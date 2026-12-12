@@ -44,4 +44,4 @@ ENV DISPLAY=:99
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD pgrep -f "^python.*bot.py" || exit 1
 
-CMD ["sh", "-c", "rm -f /tmp/.X99-lock && Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp & exec python -u bot.py"]
+CMD ["sh", "-c", "rm -f /tmp/.X99-lock && Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp & (adb start-server >/dev/null 2>&1 && for i in 1 2 3 4 5 6 7 8 9 10 11 12; do adb connect \"${ANDROID_ADB_HOST:-android:5555}\" 2>/dev/null | grep -qi connected && break; sleep 5; done) & exec python -u bot.py"]
