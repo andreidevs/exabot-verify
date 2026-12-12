@@ -124,11 +124,13 @@ class AuthStripProxyRelay:
         self._upstream: Optional[Tuple[str, int, Optional[str]]] = None
         self._server: Optional[socket.socket] = None
         self._running = False
+        self.connection_count = 0
 
     def set_upstream(self, proxy_url: str) -> None:
         parsed = _parse_upstream(proxy_url)
         with self._lock:
             self._upstream = parsed
+            self.connection_count = 0
 
     def ensure_started(self) -> int:
         with self._lock:
@@ -184,6 +186,11 @@ class AuthStripProxyRelay:
             head, rest = buf[:sep], buf[sep + 4:]
             with self._lock:
                 up = self._upstream
+                self.connection_count += 1
+                cnt = self.connection_count
+            if cnt <= 5 or cnt % 25 == 0:
+                first_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+                logger.info("Android proxy relay #%d: %s", cnt, first_line[:120])
             if not up:
                 client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
                 return
