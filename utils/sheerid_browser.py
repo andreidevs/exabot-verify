@@ -99,12 +99,12 @@ def pick_viewport() -> Dict[str, int]:
 # Realistic Windows desktop profiles. One is chosen per attempt so the
 # fingerprint is not identical every run.
 DEVICE_PROFILES = [
-    {"cores": 4, "memory": 8, "gpu": "Intel(R) UHD Graphics 620", "w": 1366, "h": 768},
-    {"cores": 8, "memory": 8, "gpu": "Intel(R) UHD Graphics 630", "w": 1536, "h": 864},
-    {"cores": 8, "memory": 16, "gpu": "Intel(R) Iris(R) Xe Graphics", "w": 1920, "h": 1080},
-    {"cores": 12, "memory": 16, "gpu": "NVIDIA GeForce GTX 1650", "w": 1920, "h": 1080},
-    {"cores": 6, "memory": 8, "gpu": "AMD Radeon(TM) Graphics", "w": 1440, "h": 900},
-    {"cores": 16, "memory": 16, "gpu": "NVIDIA GeForce RTX 3060", "w": 2560, "h": 1440},
+    {"cores": 4, "memory": 8, "vendor": "Intel", "gpu": "Intel(R) UHD Graphics 620", "w": 1366, "h": 768},
+    {"cores": 8, "memory": 8, "vendor": "Intel", "gpu": "Intel(R) UHD Graphics 630", "w": 1536, "h": 864},
+    {"cores": 8, "memory": 16, "vendor": "Intel", "gpu": "Intel(R) Iris(R) Xe Graphics", "w": 1920, "h": 1080},
+    {"cores": 12, "memory": 16, "vendor": "NVIDIA", "gpu": "NVIDIA GeForce GTX 1650", "w": 1920, "h": 1080},
+    {"cores": 6, "memory": 8, "vendor": "AMD", "gpu": "AMD Radeon(TM) Graphics", "w": 1440, "h": 900},
+    {"cores": 16, "memory": 16, "vendor": "NVIDIA", "gpu": "NVIDIA GeForce RTX 3060", "w": 2560, "h": 1440},
 ]
 
 
@@ -309,18 +309,37 @@ IDENTITY_SCRIPT = r"""
         if (key.indexOf('cdc_') === 0) delete window[key];
       }
     } catch (e) {}
-    // WebGL
+    // WebGL: masked + unmasked values must agree, on both WebGL1 and WebGL2.
     try {
-      const getParameter = WebGLRenderingContext.prototype.getParameter;
-      WebGLRenderingContext.prototype.getParameter = function (param) {
-        // Typical Windows Chrome ANGLE renderer, not the Linux OpenGL one.
-        if (param === 37445) return 'Google Inc. (Intel)';
-        if (param === 37446) {
-          const gpu = (window.__deviceProfile && window.__deviceProfile.gpu) || 'Intel(R) UHD Graphics 630';
-          return 'ANGLE (Intel, ' + gpu + ' Direct3D11 vs_5_0 ps_5_0, D3D11)';
+      const profile = window.__deviceProfile || {};
+      const vendor = profile.vendor || 'Intel';
+      const gpu = profile.gpu || 'Intel(R) UHD Graphics 630';
+      const unmaskedVendor = 'Google Inc. (' + vendor + ')';
+      const unmaskedRenderer = 'ANGLE (' + vendor + ', ' + gpu + ' Direct3D11 vs_5_0 ps_5_0, D3D11)';
+      const patch = (proto) => {
+        if (!proto || !proto.getParameter) return;
+        const orig = proto.getParameter;
+        proto.getParameter = function (param) {
+          if (param === 37445) return unmaskedVendor;      // UNMASKED_VENDOR_WEBGL
+          if (param === 37446) return unmaskedRenderer;    // UNMASKED_RENDERER_WEBGL
+          if (param === 7936) return 'WebKit';             // VENDOR
+          if (param === 7937) return 'WebKit WebGL';       // RENDERER
+          return orig.call(this, param);
+        };
+        const origExt = proto.getExtension;
+        if (origExt) {
+          proto.getExtension = function (name) {
+            if (name === 'WEBGL_debug_renderer_info') {
+              return { UNMASKED_VENDOR_WEBGL: 37445, UNMASKED_RENDERER_WEBGL: 37446 };
+            }
+            return origExt.call(this, name);
+          };
         }
-        return getParameter.call(this, param);
       };
+      patch(WebGLRenderingContext.prototype);
+      if (typeof WebGL2RenderingContext !== 'undefined') {
+        patch(WebGL2RenderingContext.prototype);
+      }
     } catch (e) {}
   } catch (e) {}
 })();
