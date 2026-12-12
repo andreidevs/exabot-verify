@@ -323,3 +323,17 @@ def _lock_school(verifier, state: str) -> None:
     chosen = random.choice(matches)
     verifier._early_school_id = chosen
     logger.info("Sticky geo locked school %s for state %s", chosen, state.upper())
+
+
+def remember_account(user_id: int, account: dict) -> None:
+    record = _SESSIONS.setdefault(int(user_id), {})
+    record["account"] = {
+        "email": account.get("email") or "",
+        "password": account.get("password") or "",
+        "totp_secret": account.get("totp_secret") or "",
+    }
+
+
+def get_account(user_id: int):
+    record = _SESSIONS.get(int(user_id)) or {}
+    return record.get("account")

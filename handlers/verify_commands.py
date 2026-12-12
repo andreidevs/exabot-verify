@@ -1042,3 +1042,34 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
         "Session: " + record["session_id"][:16],
     ]
     await update.message.reply_text("\n".join(lines))
+
+
+async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Accept email:password:totp_secret and show the current 2FA code."""
+    if await reject_group_command(update):
+        return
+    raw = " ".join(context.args or []).strip()
+    if not raw and update.message and update.message.text:
+        raw = update.message.text
+    from utils.account_line import parse_account_line, totp_code
+    from utils import proxy_session
+
+    account = parse_account_line(raw)
+    if not account:
+        await update.message.reply_text(
+            "Format: email:password:2fa_secret
+"
+            "Example: name@gmail.com:password:BASE32SECRET"
+        )
+        return
+    code = totp_code(account["totp_secret"])
+    proxy_session.remember_account(update.effective_user.id, account)
+    await update.message.reply_text(
+        "Account saved for this session.
+"
+        "Email: " + account["email"] + "
+"
+        "2FA code now: " + code + "
+"
+        "Password is not shown. Use it only for an account you own."
+    )
