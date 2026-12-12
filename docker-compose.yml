@@ -123,7 +123,7 @@ services:
   # Rooted by default (adb root works), ADB on 5555 — same as before, so the bot
   # needs no change. GApps/Play Store are not bundled; /g1run installs them via ADB.
   android:
-    image: redroid/redroid:11.0.0-latest
+    image: ${ANDROID_IMAGE:-redroid/redroid:11.0.0-latest}
     container_name: exabot-android
     restart: unless-stopped
     privileged: true

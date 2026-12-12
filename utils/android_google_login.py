@@ -437,7 +437,8 @@ def ensure_play_store() -> str:
     adb = lambda *a, **k: _adb("-s", serial, *a, **k)
 
     r = adb("shell", "pm", "path", "com.android.vending", timeout=15)
-    if "Phonesky.apk" in (r.stdout or ""):
+    vending_path = (r.stdout or "").strip()
+    if "package:" in vending_path and "LicenseChecker" not in vending_path:
         return "Play Store already installed"
 
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
