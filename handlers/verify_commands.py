@@ -1105,6 +1105,59 @@ async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db:
 
 
 
+
+async def g1script_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Run the G1 Frida SKU script on the already-logged-in Android account."""
+    if await reject_group_command(update):
+        return
+    import subprocess, os, sys
+
+    args = context.args or []
+    mode = (args[0] if args else "batch").strip().lower()
+    dry = "--dry" in args or "dry" in args
+
+    script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
+    script = os.path.join(script_dir, "g1stack.py")
+    if not os.path.isfile(script):
+        await update.message.reply_text("Script not found: " + script)
+        return
+
+    cmd = [sys.executable, script]
+    if mode in ("batch", "stack", ""):
+        cmd.append("--batch")
+    elif mode == "dry":
+        cmd.append("--dry")
+    if dry and "--dry" not in cmd:
+        cmd.append("--dry")
+
+    status = await update.message.reply_text(
+        "Starting G1 script on the account already logged in on MuMu...\n"
+        "Command: " + " ".join(cmd[-2:])
+    )
+
+    def _run():
+        proc = subprocess.run(
+            cmd,
+            cwd=script_dir,
+            capture_output=True,
+            text=True,
+            timeout=360,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return proc.returncode, out[-3800:]
+
+    try:
+        code, output = await asyncio.to_thread(_run)
+    except Exception as exc:
+        await status.edit_text("Script failed: " + str(exc))
+        return
+
+    msg = "Script finished (exit " + str(code) + "):\n" + (output.strip() or "(no output)")
+    if len(msg) > 4000:
+        msg = msg[:4000] + "\n...truncated"
+    await status.edit_text(msg)
+
+
 async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
     """Login with email:password:2fa then run the G1 Frida SKU script."""
     if await reject_group_command(update):
