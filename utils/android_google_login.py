@@ -75,11 +75,28 @@ def wait_for_boot(timeout=180, target: Optional[str] = None) -> bool:
     return False
 
 
+def _disable_play_protect(serial: Optional[str]) -> None:
+    """Отключает Play Protect проверку для ADB-установок (иначе uiautomator APK зависает на диалоге)."""
+    if not serial:
+        return
+    try:
+        _adb(
+            "-s", serial, "shell",
+            "settings put global package_verifier_enable 0; "
+            "settings put global verifier_verify_adb_installs 0; "
+            "settings put secure package_verifier_user_consent -1",
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 class AndroidGoogleLogin:
     def __init__(self, serial: Optional[str] = None):
         if Device is None:
             raise RuntimeError("uiautomator package not installed")
         self.serial = ensure_adb_connected(target=serial)
+        _disable_play_protect(self.serial)
         self.d = Device(self.serial) if self.serial else Device()
         try:
             self.d.orientation = "n"
@@ -492,6 +509,7 @@ def login_play_store(email: str, password: str, totp_secret: str = "") -> str:
     serial = ensure_adb_connected()
     if not serial:
         return "no adb"
+    _disable_play_protect(serial)
     ensure_play_store()
     adb = lambda *a, **k: _adb("-s", serial, *a, **k)
     # Launch Play Store
