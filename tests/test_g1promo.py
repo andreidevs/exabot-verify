@@ -18,17 +18,21 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 import g1promo
+import g1stack
 import ultra0_opt
 from bot import register_handlers
+from handlers import verify_commands
 from handlers.verify_commands import (
     _format_promo_output,
     _parse_promo_result,
     _promo_family,
     g1promo_command,
+    g1run_command,
+    spoof_command,
 )
 from telegram.ext import Application
 from tests.test_android_spoof import FakeAdb, FakeResult, _patched_module
-from utils import android_spoof
+from utils import android_spoof, g1_account_state
 
 
 FIXTURE_PROFILES = {
@@ -191,6 +195,76 @@ class G1PromoScriptTests(unittest.TestCase):
                 fake_frida.get_usb_device.assert_called_once_with(timeout=7)
                 self.assertEqual(dev, fake_frida.get_usb_device.return_value)
 
+    def test_ensure_frida_module_enforces_16x(self):
+        fake16 = mock.MagicMock(__version__="16.5.9")
+        with mock.patch.dict(sys.modules, {"frida": fake16}):
+            self.assertTrue(g1promo.ensure_frida_module())
+
+        fake17 = mock.MagicMock(__version__="17.31.1")
+        with mock.patch.dict(sys.modules, {"frida": fake17}):
+            with self.assertRaises(ultra0_opt.EnvError) as ctx:
+                g1promo.ensure_frida_module()
+            self.assertIn("16.5.9", str(ctx.exception))
+
+    def test_g1stack_setup_frida_forward(self):
+        env_clean = dict(os.environ)
+        env_clean.pop("G1_FRIDA_REMOTE", None)
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            with mock.patch.object(ultra0_opt, "SERIAL", "android:5555"):
+                with mock.patch.object(
+                    subprocess, "run", return_value=FakeResult(returncode=0)
+                ) as mock_run:
+                    self.assertTrue(g1stack._setup_frida_forward())
+                    self.assertTrue(os.environ.get("G1_FRIDA_REMOTE", "").startswith("127.0.0.1:"))
+                    self.assertIn("forward", mock_run.call_args[0][0])
+
+    def test_confirm_zero_multilang_and_paid_guard(self):
+        # EN free trial with post-trial price -> safe to confirm
+        with mock.patch.object(
+            ultra0_opt, "screen_text", return_value="Google One Free trial 3 months. Then $19.99/month. Subscribe"
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["confirmed"])
+            m_tap.assert_called_once()
+
+        # RU free trial with post-trial RUB price -> safe to confirm
+        with mock.patch.object(
+            ultra0_opt, "screen_text", return_value="Бесплатный пробный период 3 мес. Далее 1 990 ₽/мес. Подписаться"
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["confirmed"])
+            m_tap.assert_called_once()
+
+        # Paid charge in RUB without free trial -> MUST NOT tap Subscribe
+        with mock.patch.object(
+            ultra0_opt, "screen_text", return_value="Google One 2 TB. 1 990 ₽ к оплате сегодня. Подписаться"
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertFalse(res["confirmed"])
+            self.assertIn("1 990", res["price"])
+            m_tap.assert_not_called()
+
+        # Paid due today even if "free trial" text appears -> MUST NOT tap Subscribe
+        with mock.patch.object(
+            ultra0_opt, "screen_text", return_value="Free trial ended. $19.99 due today. Subscribe"
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertFalse(res["confirmed"])
+            m_tap.assert_not_called()
+
+        # Ineligible account in RU -> marked ineligible, not confirmed
+        with mock.patch.object(
+            ultra0_opt, "screen_text", return_value="Предложение недоступно для этого аккаунта"
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True), \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["ineligible"])
+            self.assertFalse(res["confirmed"])
+
 
 class PromoFormattingTests(unittest.TestCase):
     def test_promo_family_helper(self):
@@ -249,8 +323,12 @@ class G1PromoCommandTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.snapshot = os.path.join(self.tmp, "snap.json")
+        self.ledger = os.path.join(self.tmp, "accounts.json")
         self.adb = FakeAdb(props={"ro.product.model": "ruler"})
-        self.patches = _patched_module(self.adb, self.snapshot, profiles=FIXTURE_PROFILES)
+        self.patches = list(_patched_module(self.adb, self.snapshot, profiles=FIXTURE_PROFILES)) + [
+            mock.patch.object(g1_account_state, "STATE_PATH", self.ledger),
+            mock.patch("utils.android_google_login.ensure_play_store", return_value="Play Store already installed"),
+        ]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
@@ -329,12 +407,21 @@ class G1PromoCommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--wait") + 1], "120")
         self.assertEqual(cmd[cmd.index("--serial") + 1], "android:5555")
         self.assertNotIn("--dry", cmd)
+        self.assertNotIn("pass123", cmd)
+        self.assertEqual(m_sub.call_args[1]["env"]["G1_PURCHASE_PASSWORD"], "pass123")
         self.assertEqual(m_sub.call_args[1]["timeout"], 900)
 
         final_msg = u.message.edits[-1]
         self.assertIn("promo activated", final_msg.lower())
         self.assertIn("3months-eft-xiaomi-2026", final_msg)
         self.assertIn("none -> 2027-03-12", final_msg)
+        self.assertNotIn("pass123", final_msg)
+
+        # Ledger persisted the successful activation
+        rec = g1_account_state.is_promo_used("user@gmail.com")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["offer_id"], "3months-eft-xiaomi-2026")
+        self.assertEqual(rec["expiry_after"], "2027-03-12")
 
     def test_dry_flag_and_spoof_device_env_fallback(self):
         u, ctx = self._update(["user@gmail.com:pass123:JBSWY3DPEHPK3PXP", "--dry"])
@@ -395,6 +482,117 @@ class G1PromoCommandTests(unittest.TestCase):
              mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="g1promo", timeout=900)):
             asyncio.run(g1promo_command(u, ctx, db=None))
         self.assertIn("Promo script failed", u.message.edits[-1])
+
+    def test_pin_override_and_ledger_duplicate_block_and_force(self):
+        # 1) First live run with explicit --pin sets G1_PURCHASE_PASSWORD to the PIN
+        u1, ctx1 = self._update(
+            ["user@gmail.com:acctpass:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--pin", "778899"]
+        )
+        sub_out = (
+            'G1PROMO_RESULT={"family":"xiaomi","status":"subscribed","sku":"g1.2tb.ai.subs_variant",'
+            '"offer_id":"3months-eft-xiaomi-2026","period":"P3M","zero_offers":1,'
+            '"expiry_before":null,"expiry_after":"2027-03-12"}\n'
+        )
+        with mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=sub_out, returncode=0)) as m_sub:
+            asyncio.run(g1promo_command(u1, ctx1, db=None))
+        self.assertEqual(m_sub.call_args[1]["env"]["G1_PURCHASE_PASSWORD"], "778899")
+        self.assertNotIn("778899", " ".join(m_sub.call_args[0][0]))
+        self.assertNotIn("778899", u1.message.edits[-1])
+
+        # 2) Repeat live run without --force is blocked by ledger before touching Android
+        u2, ctx2 = self._update(["user@gmail.com:acctpass:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax"])
+        with mock.patch("utils.android_google_login.login_google") as m_login:
+            asyncio.run(g1promo_command(u2, ctx2, db=None))
+            m_login.assert_not_called()
+        self.assertIn("already activated", u2.message.replies[0].lower())
+        self.assertIn("--force", u2.message.replies[0])
+
+        # 3) --dry still runs on a used account without wiping used=True
+        u3, ctx3 = self._update(["user@gmail.com:acctpass:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--dry"])
+        dry_out = 'G1PROMO_RESULT={"family":"xiaomi","status":"dry_scan","zero_offers":0}\n'
+        with mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=dry_out, returncode=0)):
+            asyncio.run(g1promo_command(u3, ctx3, db=None))
+        self.assertIn("dry scan", u3.message.edits[-1].lower())
+        self.assertIsNotNone(g1_account_state.is_promo_used("user@gmail.com"))
+
+        # 4) --force bypasses the ledger block
+        u4, ctx4 = self._update(["user@gmail.com:acctpass:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--force"])
+        with mock.patch("utils.android_google_login.login_google", return_value="ok") as m_login, \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=sub_out, returncode=0)):
+            asyncio.run(g1promo_command(u4, ctx4, db=None))
+        m_login.assert_called_once()
+
+    def test_android_device_lock_rejects_concurrent_runs(self):
+        async def _scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _slow_to_thread(fn, *a, **kw):
+                started.set()
+                await release.wait()
+                return fn(*a, **kw)
+
+            u1, ctx1 = self._update(["a@gmail.com:pass1:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--dry"])
+            u2, ctx2 = self._update(["b@gmail.com:pass2:JBSWY3DPEHPK3PXP", "Pixel10ProXL", "--dry"])
+            u3, ctx3 = self._update(["Pixel10ProXL"])
+
+            dry_out = 'G1PROMO_RESULT={"family":"xiaomi","status":"dry_scan","zero_offers":0}\n'
+            with mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+                 mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+                 mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+                 mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+                 mock.patch("subprocess.run", return_value=FakeResult(stdout=dry_out, returncode=0)):
+                orig_to_thread = asyncio.to_thread
+                call_count = 0
+
+                async def _hook(fn, *a, **kw):
+                    nonlocal call_count
+                    call_count += 1
+                    if call_count == 2:  # pause inside first apply_profile after lock acquired
+                        started.set()
+                        await release.wait()
+                    return await orig_to_thread(fn, *a, **kw)
+
+                with mock.patch.object(verify_commands.asyncio, "to_thread", side_effect=_hook):
+                    t1 = asyncio.create_task(g1promo_command(u1, ctx1, db=None))
+                    await started.wait()
+                    await g1promo_command(u2, ctx2, db=None)
+                    await spoof_command(u3, ctx3, db=None)
+                    release.set()
+                    await t1
+
+            return u2.message.replies[0], u3.message.replies[0]
+
+        msg_promo2, msg_spoof = asyncio.run(_scenario())
+        self.assertIn("busy", msg_promo2.lower())
+        self.assertIn("busy", msg_spoof.lower())
+
+    def test_g1run_passes_serial_and_purchase_password(self):
+        u, ctx = self._update(["user@gmail.com:mysecret:JBSWY3DPEHPK3PXP"])
+        with mock.patch.dict(os.environ, {"ANDROID_ADB_HOST": "android:5555"}, clear=False):
+            with mock.patch("utils.android_google_login.login_google", return_value="ok") as m_login, \
+                 mock.patch("utils.android_google_login.login_play_store", return_value="ok") as m_play, \
+                 mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+                 mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+                 mock.patch("subprocess.run", return_value=FakeResult(stdout="done", returncode=0)) as m_sub:
+                asyncio.run(g1run_command(u, ctx, db=None))
+        m_login.assert_called_once()
+        m_play.assert_called_once()
+        cmd = m_sub.call_args[0][0]
+        self.assertTrue(cmd[1].endswith("g1stack.py"))
+        self.assertEqual(cmd[cmd.index("--serial") + 1], "android:5555")
+        self.assertEqual(m_sub.call_args[1]["env"]["G1_PURCHASE_PASSWORD"], "mysecret")
 
     def test_bot_registers_g1promo_and_spoof(self):
         app = Application.builder().token("123456:TEST-TOKEN").build()

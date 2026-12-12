@@ -39,5 +39,5 @@ Faker==33.1.0
 uiautomator==1.0.2
 setuptools==75.8.0
 
-# Frida instrumentation for Android G1 scripts
-frida==17.31.1
+# Frida instrumentation for Android G1 scripts (16.5.9 required; 17.x removed Java bridge)
+frida==16.5.9

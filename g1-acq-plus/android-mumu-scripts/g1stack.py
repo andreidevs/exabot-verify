@@ -17,7 +17,7 @@
     py g1stack.py --start 2      # 从第 2 档开始（第 1 档已订好时）
     py g1stack.py --dry          # 只查不改，打印四档是否可用
 """
-import argparse, os, sqlite3, subprocess, tempfile, time, datetime, json
+import argparse, os, socket, sqlite3, subprocess, tempfile, time, datetime, json
 import ultra0_opt as U
 
 SKU = U.PRODUCT_PRO          # g1.2tb.ai.subs_variant
@@ -70,10 +70,47 @@ def fmt_exp(e):
     return f"{e[2]}（{e[1]}）" if e else "未读到"
 
 
+def _connect_serial(serial):
+    if not serial:
+        return
+    if serial in [d[0] for d in U.list_devices()]:
+        return
+    if ":" in serial:
+        U.note("adb connect " + serial + "...")
+        try:
+            U.sh("connect", serial, timeout=15)
+        except Exception as exc:
+            U.warn("adb connect failed: " + str(exc))
+        time.sleep(1)
+
+
+def _setup_frida_forward():
+    if os.environ.get("G1_FRIDA_REMOTE", "").strip():
+        U.ok("G1_FRIDA_REMOTE already set: " + os.environ["G1_FRIDA_REMOTE"])
+        return True
+    try:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        r = subprocess.run(
+            [U.ADB, "-s", U.SERIAL, "forward", "tcp:%d" % port, "tcp:27042"],
+            capture_output=True, text=True, timeout=30)
+        if r.returncode == 0:
+            os.environ["G1_FRIDA_REMOTE"] = "127.0.0.1:%d" % port
+            U.ok("frida forward 127.0.0.1:%d -> device:27042" % port)
+            return True
+        U.warn("adb forward failed: " + ((r.stderr or r.stdout or "").strip()[:160]))
+    except Exception as exc:
+        U.warn("adb forward failed: " + str(exc))
+    return False
+
+
 def run_batch(serial, dry, wait, password):
     """批量模式：18 个 SKU 一次查询，全部 $0 offer 塞进同一个收银台"""
-    U.ensure_adb(); U.ensure_device(serial); U.ensure_root()
+    U.ensure_adb(); _connect_serial(serial); U.ensure_device(serial); U.ensure_root()
     U.ensure_network(); U.ensure_frida_server(); U.ensure_module_apk()
+    _setup_frida_forward()
 
     acc = U.current_account()
     print(f"\n账号 : {acc}")
@@ -144,12 +181,15 @@ def main():
     ap.add_argument("--password", default="", help="账号密码，Play 要求重新验证时用")
     a = ap.parse_args()
 
+    purchase_password = a.password or os.environ.get("G1_PURCHASE_PASSWORD", "")
+
     if a.batch:
-        run_batch(a.serial, a.dry, max(a.wait, 60), a.password)
+        run_batch(a.serial, a.dry, max(a.wait, 60), purchase_password)
         return
 
-    U.ensure_adb(); U.ensure_device(a.serial); U.ensure_root()
+    U.ensure_adb(); _connect_serial(a.serial); U.ensure_device(a.serial); U.ensure_root()
     U.ensure_network(); U.ensure_frida_server(); U.ensure_module_apk()
+    _setup_frida_forward()
 
     acc = U.current_account()
     print(f"\n账号 : {acc}")
@@ -205,15 +245,15 @@ def main():
             continue
 
         time.sleep(5)
-        z = U.confirm_zero(wait=45, password=a.password)
+        z = U.confirm_zero(wait=45, password=purchase_password)
         print(f"  确认结果 : confirmed={z.get('confirmed')} price={z.get('price')}")
         if not z.get("confirmed"):
             print("  没确认（金额非 0 或不符条件），这一档不做")
-            U.tap_button_exact("知道了", "OK", "Got it", "取消", "Cancel")
+            U.tap_button_exact("知道了", "OK", "Got it", "取消", "Cancel", "Отмена", "Понятно")
             continue
 
         time.sleep(8)
-        U.handle_verify()
+        U.handle_verify(purchase_password)
         time.sleep(4)
         new = expiry()
         print(f"  执行后到期 : {fmt_exp(new)}")

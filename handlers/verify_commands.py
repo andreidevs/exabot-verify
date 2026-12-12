@@ -1,5 +1,6 @@
 """Verification Command Handlers"""
 import asyncio
+from contextlib import asynccontextmanager
 import itertools
 import logging
 import os
@@ -37,6 +38,31 @@ except ImportError:
         return asyncio.Semaphore(3)
 
 logger = logging.getLogger(__name__)
+
+_ANDROID_DEVICE_LOCK = asyncio.Lock()
+_ANDROID_LOCK_OWNER: Optional[str] = None
+
+
+class _AndroidDeviceBusy(Exception):
+    def __init__(self, owner: str):
+        super().__init__(owner)
+        self.owner = owner
+
+
+@asynccontextmanager
+async def _android_device_guard(owner: str):
+    """Ensure only one Android ADB/Frida operation touches the container at a time."""
+    global _ANDROID_LOCK_OWNER
+    if _ANDROID_DEVICE_LOCK.locked():
+        raise _AndroidDeviceBusy(_ANDROID_LOCK_OWNER or "another task")
+    await _ANDROID_DEVICE_LOCK.acquire()
+    _ANDROID_LOCK_OWNER = owner
+    try:
+        yield
+    finally:
+        _ANDROID_LOCK_OWNER = None
+        if _ANDROID_DEVICE_LOCK.locked():
+            _ANDROID_DEVICE_LOCK.release()
 
 
 async def _safe_edit_text(
@@ -1091,8 +1117,15 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     if not raw and update.message and update.message.text:
         raw = update.message.text
     from utils.account_line import parse_account_line
-    from utils.android_google_login import login_google as android_login
-    import subprocess, os, sys
+    from utils.android_google_login import (
+        DEFAULT_ADB_TARGET,
+        ensure_google_one,
+        ensure_play_store,
+        full_prep,
+        login_google as android_login,
+        login_play_store,
+    )
+    import subprocess, sys
 
     account = parse_account_line(raw)
     if not account:
@@ -1104,65 +1137,86 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         )
         return
 
-    status = await update.message.reply_text(
-        "Logging into Android emulator as " + account["email"] + "..."
-    )
-
-    def _do_login():
-        return android_login(
-            account["email"],
-            account["password"],
-            account.get("totp_secret") or "",
-        )
-
     try:
-        login_result = await asyncio.to_thread(_do_login)
-    except Exception as exc:
-        await status.edit_text("Android login failed: " + str(exc))
-        return
+        async with _android_device_guard(f"/g1login ({account['email']})"):
+            status = await update.message.reply_text(
+                "Logging into Android emulator as " + account["email"] + "..."
+            )
 
-    from utils.android_google_login import ensure_google_one, full_prep, login_play_store
-    app_status = await asyncio.to_thread(ensure_google_one)
-    prep = await asyncio.to_thread(full_prep)
-    await status.edit_text(
-        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
-    )
+            def _do_login():
+                return android_login(
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
 
-    # Run the Frida script
-    script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
-    script = os.path.join(script_dir, "g1stack.py")
-    if not os.path.isfile(script):
-        await status.edit_text("Script not found after login: " + script)
-        return
+            try:
+                login_result = await asyncio.to_thread(_do_login)
+                ps_status = await asyncio.to_thread(ensure_play_store)
+                await asyncio.to_thread(
+                    login_play_store,
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
+            except Exception as exc:
+                await status.edit_text("Android login failed: " + str(exc))
+                return
 
-    def _run():
-        proc = subprocess.run(
-            [sys.executable, script, "--batch"],
-            cwd=script_dir,
-            capture_output=True,
-            text=True,
-            timeout=360,
+            app_status = await asyncio.to_thread(ensure_google_one)
+            prep = await asyncio.to_thread(full_prep)
+            await status.edit_text(
+                "Login step: " + login_result + "\n" + ps_status + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
+            )
+
+            script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
+            script = os.path.join(script_dir, "g1stack.py")
+            if not os.path.isfile(script):
+                await status.edit_text("Script not found after login: " + script)
+                return
+
+            serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+            cmd = [sys.executable, script, "--batch"]
+            if serial:
+                cmd.extend(["--serial", serial])
+            sub_env = dict(os.environ)
+            if account.get("password"):
+                sub_env["G1_PURCHASE_PASSWORD"] = account["password"]
+
+            def _run():
+                proc = subprocess.run(
+                    cmd,
+                    cwd=script_dir,
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=360,
+                )
+                out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                return proc.returncode, out[-3800:]
+
+            try:
+                code, output = await asyncio.to_thread(_run)
+            except Exception as exc:
+                await status.edit_text("Script failed: " + str(exc))
+                return
+
+            msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
+            if len(msg) > 4000:
+                msg = msg[:4000] + "\n...truncated"
+            await status.edit_text(msg)
+    except _AndroidDeviceBusy as busy:
+        await update.message.reply_text(
+            f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
         )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        return proc.returncode, out[-3800:]
-
-    try:
-        code, output = await asyncio.to_thread(_run)
-    except Exception as exc:
-        await status.edit_text("Script failed: " + str(exc))
-        return
-
-    msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
-    if len(msg) > 4000:
-        msg = msg[:4000] + "\n...truncated"
-    await status.edit_text(msg)
 
 
 async def g1script_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
     """Run the G1 Frida SKU script on the already-logged-in Android account."""
     if await reject_group_command(update):
         return
-    import subprocess, os, sys
+    import subprocess, sys
+    from utils.android_google_login import DEFAULT_ADB_TARGET
 
     args = context.args or []
     mode = (args[0] if args else "batch").strip().lower()
@@ -1181,33 +1235,42 @@ async def g1script_command(update: Update, context: ContextTypes.DEFAULT_TYPE, d
         cmd.append("--dry")
     if dry and "--dry" not in cmd:
         cmd.append("--dry")
-
-    status = await update.message.reply_text(
-        "Starting G1 script on the account already logged in on MuMu...\n"
-        "Command: " + " ".join(cmd[-2:])
-    )
-
-    def _run():
-        proc = subprocess.run(
-            cmd,
-            cwd=script_dir,
-            capture_output=True,
-            text=True,
-            timeout=360,
-        )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        return proc.returncode, out[-3800:]
+    serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+    if serial:
+        cmd.extend(["--serial", serial])
 
     try:
-        code, output = await asyncio.to_thread(_run)
-    except Exception as exc:
-        await status.edit_text("Script failed: " + str(exc))
-        return
+        async with _android_device_guard("/g1script"):
+            status = await update.message.reply_text(
+                "Starting G1 script on the account already logged in on Android...\n"
+                "Command: " + " ".join(cmd[2:])
+            )
 
-    msg = "Script finished (exit " + str(code) + "):\n" + (output.strip() or "(no output)")
-    if len(msg) > 4000:
-        msg = msg[:4000] + "\n...truncated"
-    await status.edit_text(msg)
+            def _run():
+                proc = subprocess.run(
+                    cmd,
+                    cwd=script_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=360,
+                )
+                out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                return proc.returncode, out[-3800:]
+
+            try:
+                code, output = await asyncio.to_thread(_run)
+            except Exception as exc:
+                await status.edit_text("Script failed: " + str(exc))
+                return
+
+            msg = "Script finished (exit " + str(code) + "):\n" + (output.strip() or "(no output)")
+            if len(msg) > 4000:
+                msg = msg[:4000] + "\n...truncated"
+            await status.edit_text(msg)
+    except _AndroidDeviceBusy as busy:
+        await update.message.reply_text(
+            f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
+        )
 
 
 async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
@@ -1218,8 +1281,15 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
     if not raw and update.message and update.message.text:
         raw = update.message.text
     from utils.account_line import parse_account_line
-    from utils.android_google_login import login_google as android_login
-    import subprocess, os, sys
+    from utils.android_google_login import (
+        DEFAULT_ADB_TARGET,
+        ensure_google_one,
+        ensure_play_store,
+        full_prep,
+        login_google as android_login,
+        login_play_store,
+    )
+    import subprocess, sys
 
     account = parse_account_line(raw)
     if not account:
@@ -1230,58 +1300,78 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         )
         return
 
-    status = await update.message.reply_text(
-        "Logging into Android emulator as " + account["email"] + "...\nThen running G1 script."
-    )
-
-    def _login():
-        return android_login(
-            account["email"],
-            account["password"],
-            account.get("totp_secret") or "",
-        )
-
     try:
-        login_result = await asyncio.to_thread(_login)
-        await asyncio.to_thread(login_play_store, account['email'], account['password'], account.get('totp_secret') or '')
-    except Exception as exc:
-        await status.edit_text("Android login failed: " + str(exc))
-        return
+        async with _android_device_guard(f"/g1run ({account['email']})"):
+            status = await update.message.reply_text(
+                "Logging into Android emulator as " + account["email"] + "...\nThen running G1 script."
+            )
 
-    from utils.android_google_login import ensure_google_one, full_prep, login_play_store
-    app_status = await asyncio.to_thread(ensure_google_one)
-    prep = await asyncio.to_thread(full_prep)
-    await status.edit_text(
-        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
-    )
+            def _login():
+                return android_login(
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
 
-    script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
-    script = os.path.join(script_dir, "g1stack.py")
-    if not os.path.isfile(script):
-        await status.edit_text("Script not found: " + script)
-        return
+            try:
+                login_result = await asyncio.to_thread(_login)
+                ps_status = await asyncio.to_thread(ensure_play_store)
+                await asyncio.to_thread(
+                    login_play_store,
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
+            except Exception as exc:
+                await status.edit_text("Android login failed: " + str(exc))
+                return
 
-    def _run():
-        proc = subprocess.run(
-            [sys.executable, script, "--batch"],
-            cwd=script_dir,
-            capture_output=True,
-            text=True,
-            timeout=360,
+            app_status = await asyncio.to_thread(ensure_google_one)
+            prep = await asyncio.to_thread(full_prep)
+            await status.edit_text(
+                "Login step: " + login_result + "\n" + ps_status + "\n" + app_status + "\n" + prep + "\nStarting G1 script..."
+            )
+
+            script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
+            script = os.path.join(script_dir, "g1stack.py")
+            if not os.path.isfile(script):
+                await status.edit_text("Script not found: " + script)
+                return
+
+            serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+            cmd = [sys.executable, script, "--batch"]
+            if serial:
+                cmd.extend(["--serial", serial])
+            sub_env = dict(os.environ)
+            if account.get("password"):
+                sub_env["G1_PURCHASE_PASSWORD"] = account["password"]
+
+            def _run():
+                proc = subprocess.run(
+                    cmd,
+                    cwd=script_dir,
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=360,
+                )
+                out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                return proc.returncode, out[-3800:]
+
+            try:
+                code, output = await asyncio.to_thread(_run)
+            except Exception as exc:
+                await status.edit_text("Script failed: " + str(exc))
+                return
+
+            msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
+            if len(msg) > 4000:
+                msg = msg[:4000] + "\n...truncated"
+            await status.edit_text(msg)
+    except _AndroidDeviceBusy as busy:
+        await update.message.reply_text(
+            f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
         )
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        return proc.returncode, out[-3800:]
-
-    try:
-        code, output = await asyncio.to_thread(_run)
-    except Exception as exc:
-        await status.edit_text("Script failed: " + str(exc))
-        return
-
-    msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
-    if len(msg) > 4000:
-        msg = msg[:4000] + "\n...truncated"
-    await status.edit_text(msg)
 
 
 _PROMO_XIAOMI_BRANDS = ("xiaomi", "poco", "redmi", "blackshark", "leitz")
@@ -1376,11 +1466,12 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
 
     import subprocess
     import sys
-    from utils import android_spoof
+    from utils import android_spoof, g1_account_state
     from utils.account_line import parse_account_line
     from utils.android_google_login import (
         DEFAULT_ADB_TARGET,
         ensure_google_one,
+        ensure_play_store,
         full_prep,
         login_google as android_login,
         login_play_store,
@@ -1392,23 +1483,46 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         tokens = parts[1:] if parts and parts[0].startswith("/") else parts
 
     dry = False
+    force = False
+    pin_override = ""
     positional = []
-    for tok in tokens:
-        if tok.startswith("-"):
-            if tok.lower() in ("--dry", "--scan", "-n", "--dry-run"):
-                dry = True
-        else:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        if low in ("--dry", "--scan", "-n", "--dry-run"):
+            dry = True
+        elif low in ("--force", "-f"):
+            force = True
+        elif low in ("--pin", "--password"):
+            if idx + 1 < len(tokens):
+                pin_override = tokens[idx + 1]
+                idx += 1
+        elif low.startswith("--pin="):
+            pin_override = tok.split("=", 1)[1]
+        elif low.startswith("--password="):
+            pin_override = tok.split("=", 1)[1]
+        elif not tok.startswith("-"):
             positional.append(tok)
+        idx += 1
 
     account = parse_account_line(positional[0]) if positional else None
     if not account:
         await update.message.reply_text(
-            "Format: /g1promo email:password:2fa_secret [device] [--dry]\n"
+            "Format: /g1promo email:password:2fa_secret [device] [--dry] [--pin <pin>] [--force]\n"
             "Example: /g1promo user@gmail.com:password:BASE32SECRET Xiaomi17ProMax --dry\n\n"
             "Spoofs the Android device, logs into Google & Play Store, scans device-brand "
-            "$0 Google One promo pools, and activates a free trial (--dry scans only)."
+            "$0 Google One promo pools, and activates a free trial.\n"
+            "Flags: --dry (scan only), --pin <pin> (Play purchase PIN override; defaults to account password), "
+            "--force (re-run even if account already activated a promo)."
         )
         return
+
+    if not dry and not force:
+        used_rec = g1_account_state.is_promo_used(account["email"])
+        if used_rec:
+            await update.message.reply_text(g1_account_state.format_used_warning(used_rec))
+            return
 
     device_arg = positional[1] if len(positional) > 1 else ""
     device_name = (device_arg or os.environ.get("SPOOF_DEVICE") or "").strip()
@@ -1428,94 +1542,117 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     family = _promo_family(profile)
     mode_label = "dry scan" if dry else "live"
     prof_label = profile or "(current device)"
-    status = await update.message.reply_text(
-        f"Starting /g1promo ({mode_label}) for {account['email']}\n"
-        f"Device: {prof_label} (family: {family})"
-    )
-
-    spoof_note = "Spoof: skipped (using current device identity)"
-    if profile:
-        await status.edit_text(f"[1/4] Applying spoof profile {profile}...")
-        try:
-            spoof_res = await asyncio.to_thread(android_spoof.apply_profile, profile)
-        except Exception as exc:
-            await status.edit_text("Spoof failed: " + str(exc))
-            return
-        spoof_note = (
-            f"Spoof: {spoof_res.get('title', profile)} "
-            f"({spoof_res.get('applied', 0)}/{spoof_res.get('total', 0)} props)"
-        )
-        if not spoof_res.get("ok"):
-            spoof_note += " [partial]"
-
-    await status.edit_text(
-        spoof_note + f"\n[2/4] Logging into Android & Play Store as {account['email']}..."
-    )
-    try:
-        login_result = await asyncio.to_thread(
-            android_login,
-            account["email"],
-            account["password"],
-            account.get("totp_secret") or "",
-        )
-        await asyncio.to_thread(
-            login_play_store,
-            account["email"],
-            account["password"],
-            account.get("totp_secret") or "",
-        )
-    except Exception as exc:
-        await status.edit_text("Android login failed: " + str(exc))
-        return
-
-    await status.edit_text(
-        spoof_note + "\nLogin: " + str(login_result) + "\n[3/4] Preparing Google One & Play Store..."
-    )
-    try:
-        app_status = await asyncio.to_thread(ensure_google_one)
-        prep = await asyncio.to_thread(full_prep)
-    except Exception as exc:
-        await status.edit_text("Android prep failed: " + str(exc))
-        return
-
-    script_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts"
-    )
-    script = os.path.join(script_dir, "g1promo.py")
-    if not os.path.isfile(script):
-        await status.edit_text("Script not found: " + script)
-        return
-
-    serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
-    cmd = [sys.executable, script, "--family", family, "--wait", "120"]
-    if serial:
-        cmd.extend(["--serial", serial])
-    if dry:
-        cmd.append("--dry")
-
-    await status.edit_text(
-        f"{spoof_note}\n{app_status}\n{prep}\n"
-        f"[4/4] Running g1promo.py (family={family}, {mode_label})..."
-    )
-
-    def _run():
-        proc = subprocess.run(
-            cmd,
-            cwd=script_dir,
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
-        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        return proc.returncode, out
+    purchase_password = pin_override or account.get("password") or ""
 
     try:
-        code, output = await asyncio.to_thread(_run)
-    except Exception as exc:
-        await status.edit_text("Promo script failed: " + str(exc))
-        return
+        async with _android_device_guard(f"/g1promo ({account['email']})"):
+            status = await update.message.reply_text(
+                f"Starting /g1promo ({mode_label}) for {account['email']}\n"
+                f"Device: {prof_label} (family: {family})"
+            )
 
-    await status.edit_text(_format_promo_output(code, output, profile=profile))
+            spoof_note = "Spoof: skipped (using current device identity)"
+            if profile:
+                await status.edit_text(f"[1/4] Applying spoof profile {profile}...")
+                try:
+                    spoof_res = await asyncio.to_thread(android_spoof.apply_profile, profile)
+                except Exception as exc:
+                    await status.edit_text("Spoof failed: " + str(exc))
+                    return
+                spoof_note = (
+                    f"Spoof: {spoof_res.get('title', profile)} "
+                    f"({spoof_res.get('applied', 0)}/{spoof_res.get('total', 0)} props)"
+                )
+                if not spoof_res.get("ok"):
+                    spoof_note += " [partial]"
+
+            await status.edit_text(
+                spoof_note + f"\n[2/4] Logging into Android & Play Store as {account['email']}..."
+            )
+            try:
+                login_result = await asyncio.to_thread(
+                    android_login,
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
+                ps_status = await asyncio.to_thread(ensure_play_store)
+                await asyncio.to_thread(
+                    login_play_store,
+                    account["email"],
+                    account["password"],
+                    account.get("totp_secret") or "",
+                )
+            except Exception as exc:
+                await status.edit_text("Android login failed: " + str(exc))
+                return
+
+            await status.edit_text(
+                spoof_note + "\nLogin: " + str(login_result) + "\n" + str(ps_status) + "\n[3/4] Preparing Google One & Play Store..."
+            )
+            try:
+                app_status = await asyncio.to_thread(ensure_google_one)
+                prep = await asyncio.to_thread(full_prep)
+            except Exception as exc:
+                await status.edit_text("Android prep failed: " + str(exc))
+                return
+
+            script_dir = os.path.join(
+                os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts"
+            )
+            script = os.path.join(script_dir, "g1promo.py")
+            if not os.path.isfile(script):
+                await status.edit_text("Script not found: " + script)
+                return
+
+            serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+            cmd = [sys.executable, script, "--family", family, "--wait", "120"]
+            if serial:
+                cmd.extend(["--serial", serial])
+            if dry:
+                cmd.append("--dry")
+
+            sub_env = dict(os.environ)
+            if purchase_password:
+                sub_env["G1_PURCHASE_PASSWORD"] = purchase_password
+
+            await status.edit_text(
+                f"{spoof_note}\n{app_status}\n{prep}\n"
+                f"[4/4] Running g1promo.py (family={family}, {mode_label})..."
+            )
+
+            def _run():
+                proc = subprocess.run(
+                    cmd,
+                    cwd=script_dir,
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                )
+                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                return proc.returncode, out
+
+            try:
+                code, output = await asyncio.to_thread(_run)
+            except Exception as exc:
+                await status.edit_text("Promo script failed: " + str(exc))
+                return
+
+            parsed = _parse_promo_result(output)
+            if parsed:
+                try:
+                    g1_account_state.record_account_result(
+                        account["email"], parsed, profile=profile, mode="promo"
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to persist g1promo account state: %s", exc)
+
+            await status.edit_text(_format_promo_output(code, output, profile=profile))
+    except _AndroidDeviceBusy as busy:
+        await update.message.reply_text(
+            f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
+        )
 
 
 async def spoof_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
@@ -1559,19 +1696,25 @@ async def spoof_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
 
     if name.lower() in ("off", "reset", "restore"):
         try:
-            result = await asyncio.to_thread(android_spoof.reset_profile)
-        except Exception as exc:
-            await update.message.reply_text("Spoof reset failed: " + str(exc))
-            return
-        if result.get("note"):
-            await update.message.reply_text(result["note"])
-        else:
+            async with _android_device_guard("/spoof off"):
+                try:
+                    result = await asyncio.to_thread(android_spoof.reset_profile)
+                except Exception as exc:
+                    await update.message.reply_text("Spoof reset failed: " + str(exc))
+                    return
+                if result.get("note"):
+                    await update.message.reply_text(result["note"])
+                else:
+                    await update.message.reply_text(
+                        "Restored original device props ("
+                        + str(result.get("restored", 0))
+                        + " props, was: "
+                        + str(result.get("profile", "?"))
+                        + ")"
+                    )
+        except _AndroidDeviceBusy as busy:
             await update.message.reply_text(
-                "Restored original device props ("
-                + str(result.get("restored", 0))
-                + " props, was: "
-                + str(result.get("profile", "?"))
-                + ")"
+                f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
             )
         return
 
@@ -1582,35 +1725,41 @@ async def spoof_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         )
         return
 
-    status_msg = await update.message.reply_text("Applying spoof profile " + profile + "...")
-
     try:
-        result = await asyncio.to_thread(android_spoof.apply_profile, profile)
-    except Exception as exc:
-        await status_msg.edit_text("Spoof failed: " + str(exc))
-        return
+        async with _android_device_guard(f"/spoof {profile}"):
+            status_msg = await update.message.reply_text("Applying spoof profile " + profile + "...")
 
-    if result["ok"]:
-        await status_msg.edit_text(
-            "Spoof applied: "
-            + result["title"]
-            + "\n"
-            + str(result["applied"])
-            + "/"
-            + str(result["total"])
-            + " props on "
-            + result["serial"]
-            + "\nNote: props reset when the container restarts - re-run /spoof after a restart."
-        )
-    else:
-        await status_msg.edit_text(
-            "Spoof partially applied: "
-            + str(result["applied"])
-            + "/"
-            + str(result["total"])
-            + "\nMismatched: "
-            + ", ".join(result["mismatched"][:5])
-            + ("\n" + result["error"] if result.get("error") else "")
+            try:
+                result = await asyncio.to_thread(android_spoof.apply_profile, profile)
+            except Exception as exc:
+                await status_msg.edit_text("Spoof failed: " + str(exc))
+                return
+
+            if result["ok"]:
+                await status_msg.edit_text(
+                    "Spoof applied: "
+                    + result["title"]
+                    + "\n"
+                    + str(result["applied"])
+                    + "/"
+                    + str(result["total"])
+                    + " props on "
+                    + result["serial"]
+                    + "\nNote: props reset when the container restarts - re-run /spoof after a restart."
+                )
+            else:
+                await status_msg.edit_text(
+                    "Spoof partially applied: "
+                    + str(result["applied"])
+                    + "/"
+                    + str(result["total"])
+                    + "\nMismatched: "
+                    + ", ".join(result["mismatched"][:5])
+                    + ("\n" + result["error"] if result.get("error") else "")
+                )
+    except _AndroidDeviceBusy as busy:
+        await update.message.reply_text(
+            f"⏳ Android container is currently busy ({busy.owner}). Please try again shortly."
         )
 
 

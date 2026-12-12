@@ -110,11 +110,19 @@ def setup_frida_forward():
 def ensure_frida_module():
     try:
         import frida
-        U.ok("frida " + frida.__version__)
+        ver = str(getattr(frida, "__version__", ""))
+        if not ver.startswith("16."):
+            U._die(
+                "frida " + ver + " is unsupported (17.x removed Java bridge); "
+                "install frida==16.5.9"
+            )
+        U.ok("frida " + ver)
         return True
+    except U.EnvError:
+        raise
     except Exception:
-        U.note("frida missing, trying pip install...")
-        return U.ensure_pip("frida", "frida", "")
+        U.note("frida missing, trying pip install frida==16.5.9...")
+        return U.ensure_pip("frida", "frida", "16.5.9")
 
 
 def offer_score(o, family):
@@ -295,17 +303,19 @@ def main():
         emit(result)
         U._die("checkout did not launch (code=" + str(launched.get("code")) + ")")
 
+    purchase_password = a.password or os.environ.get("G1_PURCHASE_PASSWORD", "")
+
     time.sleep(5)
-    z = U.confirm_zero(wait=60, password=a.password)
+    z = U.confirm_zero(wait=60, password=purchase_password)
     result["confirmed"] = bool(z.get("confirmed"))
     if not z.get("confirmed"):
         result["status"] = "not_confirmed"
-        U.tap_button_exact("知道了", "OK", "Got it", "取消", "Cancel")
+        U.tap_button_exact("知道了", "OK", "Got it", "取消", "Cancel", "Отмена", "Понятно")
         emit(result)
         return 1
 
     time.sleep(10)
-    U.handle_verify(password=a.password)
+    U.handle_verify(password=purchase_password)
     time.sleep(5)
     new = G.expiry()
     result["expiry_after"] = new[2] if new else None

@@ -429,11 +429,69 @@ def full_prep() -> str:
     return f"{play_res}; {g1_res}"
 
 
+def ensure_play_store() -> str:
+    """Устанавливает официальный Google Play Store (Phonesky.apk) поверх заглушки LicenseChecker через tmpfs-overlay."""
+    serial = ensure_adb_connected()
+    if not serial:
+        return "Play Store skipped: no adb"
+    adb = lambda *a, **k: _adb("-s", serial, *a, **k)
+
+    r = adb("shell", "pm", "path", "com.android.vending", timeout=15)
+    if "Phonesky.apk" in (r.stdout or ""):
+        return "Play Store already installed"
+
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    apk = os.path.join(here, "apks", "play-store.apk")
+    perm = os.path.join(here, "apks", "privapp-permissions-phonesky.xml")
+    if not (os.path.isfile(apk) and os.path.isfile(perm)):
+        return "Play Store APK missing in apks/"
+
+    adb("root", timeout=20)
+    time.sleep(2)
+    ensure_adb_connected(target=serial)
+
+    adb("shell", "mkdir -p /data/local/ps_overlay/priv_upper/Phonesky /data/local/ps_overlay/perm_upper", timeout=15)
+    push1 = adb("push", apk, "/data/local/ps_overlay/priv_upper/Phonesky/Phonesky.apk", timeout=120)
+    push2 = adb("push", perm, "/data/local/ps_overlay/perm_upper/privapp-permissions-phonesky.xml", timeout=30)
+    if push1.returncode != 0 or push2.returncode != 0:
+        return "Play Store push failed"
+
+    setup_cmd = (
+        "set -e; "
+        "mkdir -p /dev/ps_ovl; "
+        "mount | grep -q ' /dev/ps_ovl ' || mount -t tmpfs tmpfs /dev/ps_ovl; "
+        "mkdir -p /dev/ps_ovl/priv_upper/Phonesky /dev/ps_ovl/priv_work /dev/ps_ovl/perm_upper /dev/ps_ovl/perm_work; "
+        "cp /data/local/ps_overlay/priv_upper/Phonesky/Phonesky.apk /dev/ps_ovl/priv_upper/Phonesky/Phonesky.apk; "
+        "cp /data/local/ps_overlay/perm_upper/privapp-permissions-phonesky.xml /dev/ps_ovl/perm_upper/privapp-permissions-phonesky.xml; "
+        "chmod 755 /dev/ps_ovl/priv_upper/Phonesky; "
+        "chmod 644 /dev/ps_ovl/priv_upper/Phonesky/Phonesky.apk /dev/ps_ovl/perm_upper/privapp-permissions-phonesky.xml; "
+        "chcon -R u:object_r:system_file:s0 /dev/ps_ovl/priv_upper/Phonesky /dev/ps_ovl/perm_upper/privapp-permissions-phonesky.xml 2>/dev/null || true; "
+        "mount | grep -q ' /product/app/LicenseChecker ' || mount -t tmpfs tmpfs /product/app/LicenseChecker; "
+        "mount | grep -q ' /product/priv-app ' || mount -t overlay overlay -o lowerdir=/product/priv-app,upperdir=/dev/ps_ovl/priv_upper,workdir=/dev/ps_ovl/priv_work /product/priv-app; "
+        "mount | grep -q ' /product/etc/permissions ' || mount -t overlay overlay -o lowerdir=/product/etc/permissions,upperdir=/dev/ps_ovl/perm_upper,workdir=/dev/ps_ovl/perm_work /product/etc/permissions; "
+        "rm -rf /data/data/com.android.vending /data/user/0/com.android.vending; "
+        "setenforce 0 2>/dev/null || true; "
+        "stop && start"
+    )
+    res = adb("shell", setup_cmd, timeout=60)
+    if res.returncode != 0:
+        return "Play Store overlay failed: " + (res.stderr or res.stdout or "")[:200]
+
+    time.sleep(10)
+    for _ in range(20):
+        chk = adb("shell", "pm", "path", "com.android.vending", timeout=15)
+        if "Phonesky.apk" in (chk.stdout or ""):
+            return "Play Store installed OK"
+        time.sleep(2)
+    return "Play Store install timed out"
+
+
 def login_play_store(email: str, password: str, totp_secret: str = "") -> str:
     """Sign into Google Play Store directly so BillingClient sees the account."""
     serial = ensure_adb_connected()
     if not serial:
         return "no adb"
+    ensure_play_store()
     adb = lambda *a, **k: _adb("-s", serial, *a, **k)
     # Launch Play Store
     adb("shell", "am", "start", "-n", "com.android.vending/com.google.android.finsky.activities.MainActivity")

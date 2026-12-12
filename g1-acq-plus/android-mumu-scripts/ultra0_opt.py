@@ -1883,12 +1883,19 @@ def handle_verify(password="") -> bool:
     changed = False
     for _ in range(12):
         text = screen_text()
-        if "以后再说" in text or "Play 积分" in text:
-            tap_text("以后再说", "Not now")
+        low = text.lower()
+        if any(k in low for k in ("以后再说", "play 积分", "play points", "not now", "не сейчас")):
+            tap_text("以后再说", "Not now", "No thanks", "Не сейчас", "Нет, спасибо")
             time.sleep(2)
             changed = True
             continue
-        if ("验证" in text or "Verify" in text) and password:
+        needs_pw = any(
+            k in low for k in (
+                "验证", "verify", "confirm your password", "enter your password",
+                "подтвердите", "введите пароль",
+            )
+        )
+        if needs_pw and password:
             edits = [n for n in nodes(ui_xml()) if "EditText" in n["cls"]]
             if edits:
                 e = edits[0]
@@ -1902,8 +1909,10 @@ def handle_verify(password="") -> bool:
                 time.sleep(0.5)
                 slow_type(password, 0.08)
                 time.sleep(1.0)
-                ok_btn = (tap_button_exact("验证", "Verify")
-                          or tap_text("验证", "Verify"))
+                ok_btn = (
+                    tap_button_exact("验证", "Verify", "Confirm", "Подтвердить", "Далее", "Next")
+                    or tap_text("验证", "Verify", "Confirm", "Подтвердить")
+                )
                 time.sleep(7)
                 changed = True
                 note(f"已提交密码（按钮={'命中' if ok_btn else '没找到'}）")
@@ -1917,6 +1926,7 @@ def confirm_zero(wait=45, password="") -> dict:
     step("检查收银台金额（只在 0 元时确认）")
     out = {"price": None, "confirmed": False, "ineligible": False,
            "needs_password": False, "text": ""}
+    _sub_btns = ("订阅", "Subscribe", "Start free trial", "Подписаться", "Начать пробный период")
     for _ in range(max(3, wait // 2)):
         text = screen_text()
         if not text:
@@ -1925,13 +1935,23 @@ def confirm_zero(wait=45, password="") -> dict:
         out["text"] = text[:600]
         low = text.lower()
 
-        if "不符合免费试用条件" in text or "not eligible" in low:
+        if any(k in low for k in (
+            "不符合免费试用条件", "not eligible", "ineligible",
+            "не соответствует требованиям", "недоступно для этого аккаунта",
+        )):
             out["ineligible"] = True
             warn("Play：该账号不符合免费试用条件")
-            tap_button_exact("知道了", "OK", "Got it")
+            tap_button_exact("知道了", "OK", "Got it", "Понятно")
             return out
 
-        if "验证" in text and ("忘记了密码" in text or "Verify" in text):
+        pw_prompt = (
+            ("验证" in text and ("忘记了密码" in text or "Verify" in text))
+            or any(k in low for k in (
+                "enter your password", "confirm your password", "forgot password",
+                "введите пароль", "забыли пароль",
+            ))
+        )
+        if pw_prompt:
             if password:
                 handle_verify(password)
                 time.sleep(3)
@@ -1940,34 +1960,47 @@ def confirm_zero(wait=45, password="") -> dict:
             warn("Play 要求重新输入密码，用 --password 传，或在模拟器里手动输")
             return out
 
-        free = bool(re.search(r"免费试用\s*\d+\s*(个月|年)", text)) or "free trial" in low
-        # 通用金额：JP¥2,900 / $650.00 / ¥650 / HK$78
-        m = (re.search(r"(?:[A-Z]{2,3}\s?)?[¥$€£]\s?([\d.,]+)", text)
-             or re.search(r"([\d.,]+)\s*(?:/|per)\s*(?:month|月)", text))
-        payable = re.search(r"(今天|立即|现在)(需要)?(支付|付款)", text)
+        free = (
+            bool(re.search(r"免费试用\s*\d+\s*(个月|年)", text))
+            or "free trial" in low
+            or bool(re.search(r"\bfree\s+for\s+\d+", low))
+            or bool(re.search(r"бесплатн\w*\s+(пробн\w*|период|подписк\w*|\d+\s*(мес|год))", low))
+        )
+        # 通用金额：JP¥2,900 / $650.00 / ¥650 / HK$78 / 1 990 ₽ / 199 RUB / ₹130 / ₺99
+        m = (
+            re.search(r"(?:[A-Z]{1,3}\s?)?[¥$€£₽₹₩₺₴₸]\s?(\d[\d\s\u00a0.,]*)", text)
+            or re.search(r"(\d[\d\s\u00a0.,]*)\s*(?:₽|(?:руб\.?|RUB|USD|EUR|TRY|INR)(?!\w))", text, re.I)
+            or re.search(r"(\d[\d.,]*)\s*(?:/|per)\s*(?:month|mo|year|yr|月|мес|год)", text, re.I)
+        )
+        payable = (
+            re.search(r"(今天|立即|现在)(需要)?(支付|付款)", text)
+            or re.search(r"\b(due|charged|pay)\s+today\b", low)
+            or re.search(r"(к оплате|списание)\s+сегодня", low)
+        )
 
         if m:
-            out["price"] = m.group(0)
+            out["price"] = m.group(0).strip()
+            num_clean = re.sub(r"[\s\u00a0,]", "", m.group(1)).strip(".")
             try:
-                amount = float(m.group(1).replace(",", ""))
+                amount = float(num_clean) if num_clean else -1
             except Exception:
                 amount = -1
             if amount == 0:
-                if tap_button_exact("订阅", "Subscribe"):
+                if tap_button_exact(*_sub_btns):
                     out["confirmed"] = True
                     ok("已确认 0 元订阅")
                     return out
             elif free and not payable:
                 # 页面同时显示"免费试用 12 个月"和试用结束后的价格 —— 首期仍是 0
-                if tap_button_exact("订阅", "Subscribe"):
+                if tap_button_exact(*_sub_btns):
                     out["confirmed"] = True
-                    ok(f"已确认免费试用（试用后 {m.group(0)}）")
+                    ok(f"已确认免费试用（试用后 {out['price']}）")
                     return out
             else:
-                warn(f"当前金额 {m.group(0)} 不是 0 元，不点确认")
+                warn(f"当前金额 {out['price']} 不是 0 元，不点确认")
                 return out
         elif free:
-            if tap_button_exact("订阅", "Subscribe"):
+            if tap_button_exact(*_sub_btns):
                 out["confirmed"] = True
                 ok("已确认免费试用")
                 return out

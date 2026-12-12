@@ -321,7 +321,7 @@ docker run -d --name exabot-verify --env-file .env -v $(pwd)/logs:/app/logs exab
 /check <id>         # Check the status of any verification
 /g1                 # Google One free trial / SKU tools
 /g1run <acc>        # Login into Android emulator then run G1 stack script
-/g1promo <acc> [device] [--dry]  # Spoof device & activate $0 brand promo (Xiaomi/Pixel)
+/g1promo <acc> [device] [--dry] [--pin <pin>] [--force]  # Spoof device & activate $0 brand promo (Xiaomi/Pixel)
 /spoof [device|off] # Spoof Android device identity (SpoofingCollection)
 /history            # Show your recent verifications
 /help               # View help information
@@ -492,20 +492,21 @@ git submodule update --init spoofing
 #### Brand Promo Activation (`/g1promo`)
 
 ```
-/g1promo email:password:2fa_secret [device] [--dry]
+/g1promo email:password:2fa_secret [device] [--dry] [--pin <pin>] [--force]
 ```
 
 End-to-end flow:
 
-1. Resolves `[device]` (or falls back to `SPOOF_DEVICE`) and applies the spoof profile via `/spoof`
-2. Logs the Google account into Android and Google Play Store (`uiautomator`), ensures Google One is installed, and runs `full_prep`
-3. Runs `g1-acq-plus/android-mumu-scripts/g1promo.py` over ADB + Frida (`frida==17.31.1` in `requirements.txt`):
+1. Checks the local per-account ledger (`tmp/g1promo-accounts.json`) so an account that already activated a 1-per-account EFT promo is skipped safely unless `--force` or `--dry` is passed, and acquires the single-device Android container lock to prevent concurrent ADB/Frida collisions
+2. Resolves `[device]` (or falls back to `SPOOF_DEVICE`) and applies the spoof profile via `/spoof`
+3. Logs the Google account into Android and Google Play Store (`uiautomator`), ensures Google One is installed, and runs `full_prep`
+4. Runs `g1-acq-plus/android-mumu-scripts/g1promo.py` over ADB + Frida (`frida==16.5.9` in `requirements.txt`; 17.x removed the Java bridge and is rejected):
    - **Xiaomi / POCO / Redmi / BlackShark / Leitz** → scans 3-month pools (`g1.2tb.ai.3months_eft` + `.1`–`.30`) + `g1.2tb.ai.subs_variant`
    - **Pixel** → scans 6-month pools (`g1.2tb.ai.6months_eft` + `.1`–`.26`) + `g1.2tb.ai.subs_variant`
-   - Picks the highest-scoring **$0** offer (brand match > duration > period > pool) and launches single-offer checkout gated by `confirm_zero()` so paid offers are never purchased
-   - Verifies the subscription expiry in Google Play's `library.db` before and after
+   - Picks the highest-scoring **$0** offer (brand match > duration > period > pool) and launches single-offer checkout gated by `confirm_zero()` so paid offers are never purchased (passes `--pin` or the account password via `G1_PURCHASE_PASSWORD` if Play asks for purchase verification)
+   - Verifies the subscription expiry in Google Play's `library.db` before and after, and records the result in `tmp/g1promo-accounts.json`
    - Pass `--dry` to scan eligible $0 offers without launching checkout
-4. **Remote Frida (`G1_FRIDA_REMOTE`)**: for networked redroid/ADB targets, `g1promo.py` automatically creates an `adb forward` tunnel to device port `27042` and sets `G1_FRIDA_REMOTE=127.0.0.1:<port>` (read by `ultra0_opt._frida_device()`). You can also set `G1_FRIDA_REMOTE=host:port` manually to connect directly to a remote `frida-server`; when unset, local USB Frida is used.
+5. **Remote Frida (`G1_FRIDA_REMOTE`)**: for networked redroid/ADB targets, `g1promo.py` and `g1stack.py` automatically create an `adb forward` tunnel to device port `27042` and set `G1_FRIDA_REMOTE=127.0.0.1:<port>` (read by `ultra0_opt._frida_device()`). You can also set `G1_FRIDA_REMOTE=host:port` manually to connect directly to a remote `frida-server`; when unset, local USB Frida is used.
 
 ### Usage Flow
 

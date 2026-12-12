@@ -259,7 +259,7 @@ async def g1_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Dat
         "4. Use Turkey Apple ID for the ~3x discount Ultra plans (check status).\n\n"
         "Android (MuMu + Frida):\n"
         "/g1run email:password:2fa — login then auto-run the stack script\n"
-        "/g1promo email:password:2fa [device] [--dry] — spoof device & activate $0 brand promo (Xiaomi 3m / Pixel 6m)\n"
+        "/g1promo email:password:2fa [device] [--dry] [--pin <pin>] [--force] — spoof device & activate $0 brand promo (Xiaomi 3m / Pixel 6m)\n"
         "/spoof [device|off] — spoof Android device identity (SpoofingCollection)\n"
         "Scripts are in g1-acq-plus/android-mumu-scripts/\n"
         "- Need MuMu 12 (Root) + Frida 16.x + adb\n"
