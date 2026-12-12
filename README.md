@@ -35,6 +35,14 @@ A Python-based Telegram bot that automates SheerID student/teacher identity veri
 
 ### ✨ Core Features
 
+### 🔥 Google One SKU Tools (G1 ACQ Plus)
+
+- Integrated Shadowrocket module and SKU catalog from [g1-acq-plus](https://github.com/Dgkncn/g1-acq-plus)
+- Use `/g1` in the bot to get the module link and instructions for unlocking hidden free trial / discount SKUs for Google AI Pro and Ultra
+- Files located in `g1-acq-plus/` directory
+- **Note**: Ultra methods currently reported blocked; always check the original source for latest status
+
+
 - 🚀 **Automated Flow**: One-click information generation, document creation, and verification submission
 - 🎨 **Smart Generation**: Automatically generates student/teacher ID card PNG images
 - 💰 **Credit System**: Check-in, invite, card key redemption and paid credit packages for earning credits
