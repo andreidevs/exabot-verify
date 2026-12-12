@@ -457,16 +457,20 @@ class SheerIDBrowser:
                     "--disable-site-isolation-trials",
                 ],
             }
-            # Prefer real Chrome if installed — Google rejects pure Chromium more often.
-            try:
-                launch_kwargs["channel"] = "chrome"
-            except Exception:
-                pass
             proxy_config = playwright_proxy(self.proxy)
             if proxy_config:
                 launch_kwargs["proxy"] = proxy_config
                 logger.info("Browser proxy enabled: server=%s", proxy_config["server"])
-            self._browser = self._pw.chromium.launch(**launch_kwargs)
+            # Сначала пробуем настоящий Chrome (меньше срабатываний антибота Google),
+            # при его отсутствии откатываемся на встроенный Chromium.
+            try:
+                self._browser = self._pw.chromium.launch(channel="chrome", **launch_kwargs)
+            except Exception as chrome_exc:
+                logger.warning(
+                    "Не удалось запустить Chrome (откат на Chromium): %s",
+                    chrome_exc,
+                )
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
             # Prefer a Windows Chrome UA. Linux UAs are uncommon for student
             # verifications and are an extra fraud signal.
             context_kwargs = {

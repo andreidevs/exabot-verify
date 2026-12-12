@@ -32,8 +32,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt frida==16.5.9
 
-# Download Chromium for Playwright.
+# Установка Chromium для Playwright.
 RUN playwright install chromium
+
+# Установка Google Chrome (channel="chrome") с актуальными зависимостями Debian.
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates fonts-liberation \
+    && curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb \
+    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm -rf /tmp/chrome.deb /var/lib/apt/lists/*
 
 COPY . .
 
