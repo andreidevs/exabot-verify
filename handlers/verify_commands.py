@@ -1121,7 +1121,9 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one
+    from utils.android_google_login import ensure_google_one, skip_google_one_onboarding
+    onboard = await asyncio.to_thread(skip_google_one_onboarding)
+    await status.edit_text(status.text + "\n" + onboard if hasattr(status, "text") else onboard)
     app_status = await asyncio.to_thread(ensure_google_one)
     await status.edit_text("Login step: " + login_result + "\n" + app_status + "\nStarting G1 script...")
 

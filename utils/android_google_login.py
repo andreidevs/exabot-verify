@@ -188,3 +188,47 @@ def ensure_google_one(timeout=180) -> str:
     if "package:" in (r.stdout or ""):
         return "Google One installed OK"
     return "install failed: " + (inst.stdout or inst.stderr or "")[:300]
+
+
+def skip_google_one_onboarding(max_steps=8) -> str:
+    """Tap through Google One first-run screens (Get started, Next, Skip, etc.)."""
+    labels = (
+        "Get started", "Get Started", "Next", "Continue",
+        "Skip", "I agree", "Accept", "OK", "Got it",
+        "Not now", "No thanks", "Later", "Done",
+    )
+    tapped = 0
+    for _ in range(max_steps):
+        # dump UI and look for buttons
+        r = _adb("shell", "uiautomator", "dump", "/sdcard/uidump.xml")
+        xml = _adb("shell", "cat", "/sdcard/uidump.xml").stdout or ""
+        hit = None
+        for lab in labels:
+            if f'text="{lab}"' in xml or f"text='{lab}'" in xml:
+                hit = lab
+                break
+        if not hit:
+            break
+        # click by text via uiautomator Device if available
+        try:
+            from uiautomator import Device
+            d = Device()
+            el = d(text=hit)
+            if el.exists:
+                el.click()
+                tapped += 1
+                time.sleep(1.5)
+                continue
+        except Exception:
+            pass
+        # fallback: coordinate tap from xml bounds
+        import re
+        m = re.search(rf'text="{re.escape(hit)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            _adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
+            tapped += 1
+            time.sleep(1.5)
+        else:
+            break
+    return f"onboarding taps: {tapped}"
