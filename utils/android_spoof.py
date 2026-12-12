@@ -5,12 +5,15 @@ Profiles live in the `spoofing/` git submodule (https://github.com/andreidevs/Sp
 applied at runtime with `adb shell setprop` (the container is rooted/userdebug). Props are
 in-memory: they reset when the container restarts, re-run /spoof to re-apply.
 """
+import io
 import json
 import logging
 import os
 import re
 import subprocess
 import time
+import urllib.request
+import zipfile
 from typing import Dict, List, Optional, Tuple
 
 from utils.android_google_login import _adb, ensure_adb_connected
@@ -20,6 +23,8 @@ logger = logging.getLogger(__name__)
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEVICES_JSON = os.path.join(_ROOT, "spoofing", "devices.json")
 SNAPSHOT_PATH = os.path.join(_ROOT, "tmp", "spoof-snapshot.json")
+RESETPROP_REMOTE = "/data/local/tmp/resetprop"
+MAGISK_APK_URL = "https://github.com/topjohnwu/Magisk/releases/download/v28.1/Magisk-v28.1.apk"
 
 # Props shown in /spoof status output.
 IDENTITY_PROPS = (
@@ -132,13 +137,74 @@ def _ensure_root(serial: str, timeout: int = 30) -> bool:
     return False
 
 
+def _download_resetprop_binary(abi: str) -> str:
+    """Download and cache Magisk's multi-call binary (works as resetprop) for `abi`."""
+    safe_abi = re.sub(r"[^a-zA-Z0-9_-]", "", abi or "x86_64") or "x86_64"
+    cache_path = os.path.join(os.path.dirname(SNAPSHOT_PATH), f"resetprop-{safe_abi}")
+    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 50_000:
+        return cache_path
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    req = urllib.request.Request(MAGISK_APK_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        apk_bytes = resp.read()
+    with zipfile.ZipFile(io.BytesIO(apk_bytes)) as zf:
+        candidates = [
+            f"lib/{safe_abi}/libmagisk.so",
+            f"lib/{safe_abi}/libmagisk64.so",
+            f"lib/{safe_abi}/libmagisk32.so",
+        ]
+        member = next((c for c in candidates if c in zf.namelist()), None)
+        if not member:
+            raise RuntimeError(f"resetprop binary for ABI {safe_abi} not found in Magisk APK")
+        bin_data = zf.read(member)
+    tmp_path = cache_path + ".tmp"
+    with open(tmp_path, "wb") as fh:
+        fh.write(bin_data)
+    os.replace(tmp_path, cache_path)
+    return cache_path
+
+
+def _ensure_resetprop(serial: str) -> Optional[str]:
+    """Ensure Magisk's resetprop is available on the device (needed for `ro.*` props)."""
+    try:
+        chk = _adb(
+            "-s", serial, "shell",
+            f"[ -x {RESETPROP_REMOTE} ] && echo {RESETPROP_REMOTE} || command -v resetprop 2>/dev/null || true",
+            timeout=15,
+        )
+        found = (chk.stdout or "").strip().splitlines()
+        if found and found[0].strip():
+            return found[0].strip()
+    except Exception as exc:
+        logger.warning("resetprop check failed: %s", exc)
+
+    try:
+        abi_res = _adb("-s", serial, "shell", "getprop ro.product.cpu.abi", timeout=15)
+        abi = (abi_res.stdout or "").strip() or "x86_64"
+        local_bin = _download_resetprop_binary(abi)
+        push = _adb("-s", serial, "push", local_bin, RESETPROP_REMOTE, timeout=60)
+        if push.returncode != 0:
+            logger.warning("resetprop push failed: %s", (push.stderr or push.stdout or "").strip())
+            return None
+        _adb("-s", serial, "shell", f"chmod 755 {RESETPROP_REMOTE}", timeout=15)
+        return RESETPROP_REMOTE
+    except Exception as exc:
+        logger.warning("Failed to provision resetprop (falling back to setprop): %s", exc)
+        return None
+
+
 def _set_props(serial: str, props: Dict[str, str]) -> Tuple[bool, str]:
-    """Apply props with one batched `setprop` shell script."""
+    """Apply props with resetprop (can overwrite `ro.*`), falling back to setprop."""
     if not props:
         return True, ""
-    script = "; ".join(
-        "setprop %s '%s'" % (k, v.replace("'", "'\\''")) for k, v in props.items()
-    )
+    tool = _ensure_resetprop(serial) or "setprop"
+    cmds = []
+    for k, v in props.items():
+        if v == "" and tool != "setprop":
+            cmds.append("%s --delete %s" % (tool, k))
+        else:
+            cmds.append("%s %s '%s'" % (tool, k, v.replace("'", "'\\''")))
+    script = "; ".join(cmds)
     r = _adb("-s", serial, "shell", script, timeout=120)
     out = ((r.stdout or "") + (r.stderr or "")).strip()
     return r.returncode == 0 and not out, out[:200]

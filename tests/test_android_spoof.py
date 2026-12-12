@@ -61,8 +61,12 @@ class FakeAdb:
             script = args[-1]
             if script.startswith("id -u"):
                 return FakeResult(stdout="0\n" if self.rooted else "2000\n")
+            if "command -v resetprop" in script:
+                return FakeResult(stdout="/data/local/tmp/resetprop\n")
             self.setprop_scripts.append(script)
-            for key, value in re.findall(r"setprop (\S+) '([^']*)'", script):
+            for key in re.findall(r"(?:/\S+/)?resetprop --delete (\S+)", script):
+                self.props.pop(key, None)
+            for key, value in re.findall(r"(?:setprop|(?:/\S+/)?resetprop) (\S+) '([^']*)'", script):
                 self.props[key] = value
             return FakeResult()
         return FakeResult()
