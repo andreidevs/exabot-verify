@@ -1045,66 +1045,42 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
-    """Log into Google with email:password:totp on the sticky proxy."""
+    """Log into Google on the Android emulator (same as /g1run, login only)."""
     if await reject_group_command(update):
         return
     raw = " ".join(context.args or []).strip()
     if not raw and update.message and update.message.text:
         raw = update.message.text
     from utils.account_line import parse_account_line
-    from utils import proxy_session
-    from utils.google_login import login_google
-    from utils.sheerid_browser import SheerIDBrowser
-    from utils.captcha_solver import CaptchaSolver
+    from utils.android_google_login import login_google as android_login
 
     account = parse_account_line(raw)
     if not account:
         await update.message.reply_text(
-            "Format: email:password:2fa_secret\nExample: name@gmail.com:password:BASE32SECRET"
+            "Format: /glogin email:password:2fa_secret\n"
+            "Example: /glogin name@gmail.com:password:BASE32SECRET\n\n"
+            "Logs into the Docker Android emulator. Use /g1run to also run the script."
         )
         return
-    proxy_session.remember_account(update.effective_user.id, account)
-    sticky = proxy_session.get_session(update.effective_user.id)
-    if not sticky:
-        sticky, _, _ = await asyncio.to_thread(
-            proxy_session.create_clean_session, update.effective_user.id, ""
-        )
+
     status = await update.message.reply_text(
-        "Signing in to Google as " + account["email"] + " ..."
+        "Logging into Android emulator as " + account["email"] + "..."
     )
 
-    def _run():
-        browser = SheerIDBrowser(
-            verification_id="",
-            url="https://accounts.google.com/",
-            headless=False,
-            proxy=sticky.get("proxy") or "",
-        )
-        browser.open()
-        try:
-            solver = CaptchaSolver()
-        except Exception:
-            solver = None
-        result = login_google(
-            browser.page,
+    def _login():
+        return android_login(
             account["email"],
             account["password"],
-            account["totp_secret"],
-            solver,
+            account.get("totp_secret") or "",
         )
-        return result, browser.page.url if browser.page else ""
 
     try:
-        result, url = await asyncio.to_thread(_run)
+        result = await asyncio.to_thread(_login)
     except Exception as exc:
-        await status.edit_text("Google login failed: " + str(exc))
+        await status.edit_text("Android login failed: " + str(exc))
         return
-    await status.edit_text(
-        "Google login: " + result + "\n" + url + "\nNow send the SheerID link with /verify."
-    )
 
-
-
+    await status.edit_text("Login result: " + result)
 
 
 async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
