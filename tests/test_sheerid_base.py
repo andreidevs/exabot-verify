@@ -752,9 +752,14 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
             self.assertEqual(verifier.target_state, "ca")
             self.assertEqual(verifier.proxy, rec_ca["proxy"])
 
-            # Сессия без штата должна сбросить штат случайного вуза из __init__.
+            # Сессия без штата должна сбросить штат случайного вуза из __init__,
+            # а remember_state — зафиксировать таймзону/вуз без изменения proxy URL.
             rec_any = proxy_session.create_session(9002, "")
-            self.assertNotIn("-state-", rec_any["proxy"])
+            original_proxy = rec_any["proxy"]
+            self.assertNotIn("-state-", original_proxy)
+            proxy_session.remember_state(9002, "CA")
+            self.assertEqual(proxy_session.get_session(9002)["proxy"], original_proxy)
+
             verifier2 = BaseSheerIDVerifier(
                 verification_id="abc",
                 program_id="prog",
@@ -763,8 +768,9 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
             self.addCleanup(verifier2.close)
             verifier2.set_target_state("AZ")
             proxy_session.apply_to_verifier(verifier2, 9002)
-            self.assertEqual(verifier2.proxy, rec_any["proxy"])
+            self.assertEqual(verifier2.proxy, original_proxy)
             self.assertEqual(verifier2.target_state, "")
+            self.assertEqual(verifier2.timezone, "America/Los_Angeles")
             proxy_session.clear_session(9001)
             proxy_session.clear_session(9002)
 

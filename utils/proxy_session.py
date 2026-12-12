@@ -207,27 +207,38 @@ def get_session(user_id: int) -> Optional[Dict]:
 
 def apply_to_verifier(verifier, user_id: int) -> Optional[Dict]:
     """Привязать активную sticky-сессию пользователя к verifier до запуска браузера."""
+    from utils import sheerid_browser
+
     sticky = get_session(user_id)
     if not sticky:
         return None
     # Снимаем блокировку на время установки штата сессии, чтобы set_target_state применился.
     verifier.lock_session = False
     verifier.session_id = sticky["session_id"]
-    state = (sticky.get("state") or "").strip().lower()[:2]
-    if state:
-        verifier.set_target_state(state)
-        _lock_school(verifier, state)
+    proxy_state = (sticky.get("state") or "").strip().lower()[:2]
+    detected_state = (sticky.get("detected_state") or "").strip().lower()[:2]
+    geo_state = proxy_state or detected_state
+
+    if proxy_state:
+        verifier.set_target_state(proxy_state)
     else:
-        # Сбрасываем штат случайного вуза из __init__, чтобы прокси совпал с /createsession.
+        # Не добавляем -state- к URL прокси, чтобы Decodo остался на том же проверенном IP.
         verifier.target_state = ""
-        verifier.timezone = None
+        verifier.timezone = (
+            sheerid_browser.timezone_for_state(geo_state) if geo_state else None
+        )
         if hasattr(verifier, "_apply_session_proxy"):
             verifier._apply_session_proxy()
+
+    if geo_state:
+        _lock_school(verifier, geo_state)
+
     verifier.lock_session = True
     logger.info(
-        "Using sticky proxy session %s (state=%s) for user %s",
+        "Using sticky proxy session %s (proxy_state=%s geo_state=%s) for user %s",
         sticky["session_id"][:8],
-        state or "any",
+        proxy_state or "any",
+        geo_state or "any",
         user_id,
     )
     return sticky
@@ -282,15 +293,14 @@ def state_from_region(region: str) -> str:
 
 
 def remember_state(user_id: int, state: str) -> Optional[Dict]:
-    """Store the exit-IP state and rebuild the proxy so later hops stay there."""
+    """Сохранить фактический штат выходного IP для подбора вуза и таймзоны без пересборки URL прокси."""
     record = _SESSIONS.get(int(user_id))
     if not record:
         return None
     state = (state or "").strip().lower()[:2]
     if not state:
         return record
-    record["state"] = state
-    record["proxy"] = build_proxy(record["session_id"], state)
+    record["detected_state"] = state
     return record
 
 
