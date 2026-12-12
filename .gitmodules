@@ -1,0 +1,3 @@
+[submodule "spoofing"]
+	path = spoofing
+	url = https://github.com/andreidevs/SpoofingCollection

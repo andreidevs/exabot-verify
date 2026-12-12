@@ -102,6 +102,9 @@ services:
 
       # Хост ADB для контейнера Android-эмулятора
       - ANDROID_ADB_HOST=${ANDROID_ADB_HOST:-android:5555}
+      # Профиль spoofing (из spoofing/devices.json), применяемый к Android-
+      # контейнеру при старте. Пусто = не применять (используйте /spoof вручную)
+      - SPOOF_DEVICE=${SPOOF_DEVICE:-}
 
     # 日志持久化
     volumes:

@@ -81,6 +81,7 @@ def get_help_message(is_admin: bool = False) -> str:
         "/g1run email:password:2fa — login into Android emulator then run G1 script\n"
         "/g1script [batch|dry] — run G1 Frida script on the account already logged in on MuMu\n"
         "/g1login email:password:2fa — login into Docker Android emulator then run G1 script\n"
+        "/spoof [device|off] — spoof the Android device identity (SpoofingCollection)\n"
         "\n🎓 VERIFICATIONS\n"
         f"/verify <url> — Gemini One Pro (-{VERIFY_COST})\n"
         f"/verify2 <url> — ChatGPT Teacher K12 (-{VERIFY_COST})\n"

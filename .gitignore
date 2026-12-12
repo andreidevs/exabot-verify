@@ -75,3 +75,4 @@ Thumbs.db
 *.swp
 test_*.png
 test_*.pdf
+tmp/

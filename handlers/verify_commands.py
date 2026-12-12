@@ -1284,6 +1284,102 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
     await status.edit_text(msg)
 
 
+async def spoof_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Apply a SpoofingCollection device profile to the Android container."""
+    if await reject_group_command(update):
+        return
+    from utils import android_spoof
+
+    args = context.args or []
+    name = args[0].strip() if args else ""
+
+    def _collect():
+        return android_spoof.status(), android_spoof.list_profiles()
+
+    try:
+        st, profiles = await asyncio.to_thread(_collect)
+    except Exception as exc:
+        await update.message.reply_text("Spoofing unavailable: " + str(exc))
+        return
+
+    if not name or name.lower() in ("list", "status"):
+        lines = ["Device spoofing (SpoofingCollection)", ""]
+        snap = st.get("snapshot")
+        if st.get("connected"):
+            props = st.get("props") or {}
+            lines.append("Connected: " + str(st.get("serial", "?")))
+            for key in android_spoof.IDENTITY_PROPS:
+                lines.append("  " + key + " = " + (props.get(key) or "(empty)"))
+        else:
+            lines.append("Android container not connected (ANDROID_ADB_HOST)")
+        if snap:
+            lines.append("Applied profile: " + str(snap.get("profile", "?")))
+        else:
+            lines.append("No profile applied (real device identity)")
+        lines.append("")
+        lines.append("Profiles (/spoof <name>):")
+        for pname, title in profiles:
+            lines.append("  " + pname + " - " + title)
+        await update.message.reply_text("\n".join(lines)[:4000])
+        return
+
+    if name.lower() in ("off", "reset", "restore"):
+        try:
+            result = await asyncio.to_thread(android_spoof.reset_profile)
+        except Exception as exc:
+            await update.message.reply_text("Spoof reset failed: " + str(exc))
+            return
+        if result.get("note"):
+            await update.message.reply_text(result["note"])
+        else:
+            await update.message.reply_text(
+                "Restored original device props ("
+                + str(result.get("restored", 0))
+                + " props, was: "
+                + str(result.get("profile", "?"))
+                + ")"
+            )
+        return
+
+    profile = android_spoof.resolve_profile(name)
+    if not profile:
+        await update.message.reply_text(
+            "Unknown device: " + name + "\nSend /spoof to list profiles."
+        )
+        return
+
+    status_msg = await update.message.reply_text("Applying spoof profile " + profile + "...")
+
+    try:
+        result = await asyncio.to_thread(android_spoof.apply_profile, profile)
+    except Exception as exc:
+        await status_msg.edit_text("Spoof failed: " + str(exc))
+        return
+
+    if result["ok"]:
+        await status_msg.edit_text(
+            "Spoof applied: "
+            + result["title"]
+            + "\n"
+            + str(result["applied"])
+            + "/"
+            + str(result["total"])
+            + " props on "
+            + result["serial"]
+            + "\nNote: props reset when the container restarts - re-run /spoof after a restart."
+        )
+    else:
+        await status_msg.edit_text(
+            "Spoof partially applied: "
+            + str(result["applied"])
+            + "/"
+            + str(result["total"])
+            + "\nMismatched: "
+            + ", ".join(result["mismatched"][:5])
+            + ("\n" + result["error"] if result.get("error") else "")
+        )
+
+
 async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
     """Login to Google, grab the SheerID link and run /verify."""
     if await reject_group_command(update):
@@ -1344,3 +1440,197 @@ async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: D
         update, context, db, OneVerifier, "/verify", "gemini_one_pro", "Gemini One Pro",
         OneVerifier.parse_verification_id,
     )
+
+
+def _promo_family(profile_name: str) -> str:
+    n = (profile_name or "").lower()
+    if any(b in n for b in ("xiaomi", "poco", "redmi", "blackshark", "leitz")):
+        return "xiaomi"
+    if "pixel" in n:
+        return "pixel"
+    return "auto"
+
+
+def _parse_promo_result(output: str):
+    import json as _json
+    for line in (output or "").splitlines():
+        idx = line.find("G1PROMO_RESULT=")
+        if idx >= 0:
+            try:
+                return _json.loads(line[idx + len("G1PROMO_RESULT="):])
+            except Exception:
+                return None
+    return None
+
+
+def _format_promo_output(code: int, output: str) -> str:
+    result = _parse_promo_result(output)
+    lines = []
+    if result:
+        status = str(result.get("status"))
+        if status == "subscribed":
+            lines.append(
+                "Activated: " + str(result.get("sku")) + " / "
+                + str(result.get("offer_id")) + " (" + str(result.get("period")) + ")"
+            )
+            lines.append(
+                "Expiry: " + str(result.get("expiry_before") or "?")
+                + " -> " + str(result.get("expiry_after") or "?")
+            )
+        elif status == "dry_scan":
+            lines.append("Scan done: " + str(result.get("zero_offers")) + " zero-price offer(s) found")
+            if result.get("sku"):
+                lines.append("Best match: " + str(result.get("sku")) + " / " + str(result.get("offer_id")))
+        elif status == "no_zero_offers":
+            lines.append("No $0 offer for the " + str(result.get("family")) + " family - nothing purchased")
+        elif status == "not_confirmed":
+            lines.append("Checkout opened but was NOT confirmed (non-zero price or blocked)")
+        elif status == "launch_failed":
+            lines.append("Checkout failed to launch")
+        elif status == "unknown_family":
+            lines.append("Device brand not recognized - pass a Xiaomi/Pixel device or set SPOOF_DEVICE")
+        else:
+            lines.append("Promo script status: " + status)
+    tail = (output or "").strip()
+    if tail:
+        lines.append("---")
+        lines.append(tail[-1400:])
+    lines.append("(exit " + str(code) + ")")
+    msg = "\n".join(lines)
+    if len(msg) > 4000:
+        msg = msg[:3800] + "\n...truncated"
+    return msg
+
+
+async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Spoof a device profile, log in, activate the brand's Google One promo ($0 gate)."""
+    if await reject_group_command(update):
+        return
+    from utils.account_line import parse_account_line
+    from utils import android_spoof
+    from utils.android_google_login import (
+        DEFAULT_ADB_TARGET,
+        ensure_google_one,
+        full_prep,
+        login_google as android_login,
+        login_play_store,
+    )
+    import subprocess
+    import sys
+
+    args = list(context.args or [])
+    dry = any(a in ("--dry", "--scan") for a in args)
+    positional = [a for a in args if not a.startswith("--")]
+
+    account = parse_account_line(positional[0]) if positional else None
+    if not account:
+        await update.message.reply_text(
+            "Format: /g1promo email:password:2fa_secret [device] [--dry]\n"
+            "Example: /g1promo name@gmail.com:pass:BASE32SECRET Xiaomi17ProMax\n\n"
+            "Applies a SpoofingCollection profile (Xiaomi/POCO -> 3-month promo,\n"
+            "Pixel -> 6-month promo), logs into the Android container, then activates\n"
+            "the best $0 Google One offer (purchase happens only at zero price).\n"
+            "Without [device]: uses SPOOF_DEVICE, else the current device identity.\n"
+            "--dry: scan available offers only, no purchase."
+        )
+        return
+
+    device_arg = positional[1] if len(positional) > 1 else ""
+    profile = ""
+    if device_arg:
+        profile = android_spoof.resolve_profile(device_arg) or ""
+        if not profile:
+            await update.message.reply_text(
+                "Unknown device: " + device_arg + "\nSend /spoof to list profiles."
+            )
+            return
+    else:
+        env_dev = (os.environ.get("SPOOF_DEVICE") or "").strip()
+        if env_dev:
+            profile = android_spoof.resolve_profile(env_dev) or ""
+
+    family = _promo_family(profile)
+
+    if profile:
+        status = await update.message.reply_text(
+            "Applying spoof profile " + profile + "..."
+        )
+        try:
+            spoof_res = await asyncio.to_thread(android_spoof.apply_profile, profile)
+        except Exception as exc:
+            await status.edit_text("Spoof failed: " + str(exc))
+            return
+        if spoof_res.get("ok"):
+            await status.edit_text(
+                "Spoof applied (" + str(spoof_res.get("applied")) + "/" + str(spoof_res.get("total"))
+                + "). Logging in as " + account["email"] + "..."
+            )
+        else:
+            await status.edit_text(
+                "Spoof partially applied (" + str(spoof_res.get("applied")) + "/" + str(spoof_res.get("total"))
+                + "), continuing. Logging in as " + account["email"] + "..."
+            )
+    else:
+        status = await update.message.reply_text(
+            "Logging in as " + account["email"] + "... (no device spoof)"
+        )
+
+    def _login():
+        return android_login(
+            account["email"],
+            account["password"],
+            account.get("totp_secret") or "",
+        )
+
+    try:
+        login_result = await asyncio.to_thread(_login)
+        await asyncio.to_thread(
+            login_play_store,
+            account["email"],
+            account["password"],
+            account.get("totp_secret") or "",
+        )
+    except Exception as exc:
+        await status.edit_text("Android login failed: " + str(exc))
+        return
+
+    app_status = await asyncio.to_thread(ensure_google_one)
+    prep = await asyncio.to_thread(full_prep)
+    await status.edit_text(
+        login_result + "\n" + app_status + "\n" + prep
+        + "\nScanning Google One promo offers (" + family + " family)..."
+    )
+
+    script_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts"
+    )
+    script = os.path.join(script_dir, "g1promo.py")
+    if not os.path.isfile(script):
+        await status.edit_text("Script not found: " + script)
+        return
+
+    adb_target = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
+    cmd = [sys.executable, script, "--family", family, "--wait", "120"]
+    if adb_target:
+        cmd += ["--serial", adb_target]
+    if dry:
+        cmd.append("--dry")
+
+    def _run():
+        proc = subprocess.run(
+            cmd,
+            cwd=script_dir,
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return proc.returncode, out
+
+    try:
+        code, output = await asyncio.to_thread(_run)
+    except Exception as exc:
+        await status.edit_text("Promo script failed: " + str(exc))
+        return
+
+    await status.edit_text(_format_promo_output(code, output))

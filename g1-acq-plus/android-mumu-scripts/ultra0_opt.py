@@ -89,6 +89,16 @@ ADB = None
 SERIAL = None
 
 
+def _frida_device(timeout=10):
+    """frida 设备：环境变量 G1_FRIDA_REMOTE=host:port 时走远程
+    frida-server（redroid / 网络 ADB / adb forward），否则走本地 USB。"""
+    import frida
+    addr = os.environ.get("G1_FRIDA_REMOTE", "").strip()
+    if addr:
+        return frida.get_device_manager().add_remote_device(addr)
+    return frida.get_usb_device(timeout=timeout)
+
+
 # ---------- 基础工具 ----------
 class EnvError(RuntimeError):
     """环境不满足时抛出，菜单捕获后回到主界面，不杀进程"""
@@ -1127,7 +1137,7 @@ def read_purchase_token_frida(wait=14):
         warn("Google One 起不来，Frida 直查跳过")
         return None
     try:
-        dev = frida.get_usb_device(timeout=10)
+        dev = _frida_device()
         sess = dev.attach(pid)
     except Exception as e:
         warn(f"Frida attach 失败：{e}")
@@ -1364,7 +1374,7 @@ def run_upgrade(pid: int, target_sku: str, old_token: str,
           .replace("__TOKEN__", old_token)
           .replace("__MODE__", str(mode))
           .replace("__OFFER__", offer_id or ""))
-    dev = frida.get_usb_device(timeout=10)
+    dev = _frida_device()
     sess = dev.attach(pid)
     res = {"launched": None, "offers": [], "events": [], "errors": []}
 
@@ -1827,7 +1837,7 @@ def build_js(plan: str = "auto", list_only: bool = False) -> str:
 def run_trial(pid: int, wait=90, plan="auto", list_only=False) -> dict:
     import frida
     step("注入计费模块，查询 offer")
-    dev = frida.get_usb_device(timeout=10)
+    dev = _frida_device()
     sess = dev.attach(pid)
     res = {"offers": [], "events": [], "setup_code": None, "pd_code": None,
            "launched": None, "purchase": None, "errors": []}
@@ -3770,7 +3780,7 @@ def run_batch_stack(pid: int, skus: list = None, wait: int = 90,
     if list_only:
         js = js.replace("var EXCLUDE_PERIOD=", "var LIST_ONLY=true;\nvar EXCLUDE_PERIOD=", 1)
 
-    dev = frida.get_usb_device(timeout=10)
+    dev = _frida_device()
     sess = dev.attach(pid)
     res = {"offers": [], "batch_collected": None, "launched": None,
            "purchase": None, "events": [], "errors": []}

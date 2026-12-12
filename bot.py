@@ -33,6 +33,7 @@ from handlers.verify_commands import (
     createsession_command,
     glogin_command,
     full_command,
+    spoof_command,
     verify_command,
     verify2_command,
     verify3_command,
@@ -155,6 +156,18 @@ async def post_init(application: Application) -> None:
     logger.info("Verification thread workers: %s", workers)
     await start_load_monitoring()
 
+    # Auto-apply the device spoof profile (SPOOF_DEVICE) to the Android container.
+    spoof_env = (os.environ.get("SPOOF_DEVICE") or "").strip()
+    if spoof_env:
+        try:
+            from utils import android_spoof
+
+            msg = await asyncio.to_thread(android_spoof.apply_from_env)
+            if msg:
+                logger.info(msg)
+        except Exception as exc:
+            logger.warning("Auto-spoof (SPOOF_DEVICE=%s) failed: %s", spoof_env, exc)
+
 
 async def post_shutdown(application: Application) -> None:
     """Clean up background tasks on application shutdown."""
@@ -230,6 +243,7 @@ def register_handlers(application: Application, db: Database) -> None:
     g1login_command,
     g1script_command,
     g1login_command,
+    application.add_handler(CommandHandler("spoof", partial(spoof_command, db=db)))
     application.add_handler(CommandHandler("full", partial(full_command, db=db)))
     application.add_handler(CommandHandler("verify", partial(verify_command, db=db)))
     application.add_handler(CommandHandler("verify2", partial(verify2_command, db=db)))
