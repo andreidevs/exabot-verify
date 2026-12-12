@@ -1045,14 +1045,17 @@ async def createsession_command(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
-    """Accept email:password:totp_secret and show the current 2FA code."""
+    """Log into Google with email:password:totp on the sticky proxy."""
     if await reject_group_command(update):
         return
     raw = " ".join(context.args or []).strip()
     if not raw and update.message and update.message.text:
         raw = update.message.text
-    from utils.account_line import parse_account_line, totp_code
+    from utils.account_line import parse_account_line
     from utils import proxy_session
+    from utils.google_login import login_google
+    from utils.sheerid_browser import SheerIDBrowser
+    from utils.captcha_solver import CaptchaSolver
 
     account = parse_account_line(raw)
     if not account:
@@ -1060,11 +1063,42 @@ async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db:
             "Format: email:password:2fa_secret\nExample: name@gmail.com:password:BASE32SECRET"
         )
         return
-    code = totp_code(account["totp_secret"])
     proxy_session.remember_account(update.effective_user.id, account)
-    await update.message.reply_text(
-        "Account saved for this session.\n"
-        "Email: " + account["email"] + "\n"
-        "2FA code now: " + code + "\n"
-        "Password is not shown. Use it only for an account you own."
+    sticky = proxy_session.get_session(update.effective_user.id)
+    if not sticky:
+        sticky, _, _ = await asyncio.to_thread(
+            proxy_session.create_clean_session, update.effective_user.id, ""
+        )
+    status = await update.message.reply_text(
+        "Signing in to Google as " + account["email"] + " ..."
+    )
+
+    def _run():
+        browser = SheerIDBrowser(
+            verification_id="",
+            url="https://accounts.google.com/",
+            headless=False,
+            proxy=sticky.get("proxy") or "",
+        )
+        browser.open()
+        try:
+            solver = CaptchaSolver()
+        except Exception:
+            solver = None
+        result = login_google(
+            browser.page,
+            account["email"],
+            account["password"],
+            account["totp_secret"],
+            solver,
+        )
+        return result, browser.page.url if browser.page else ""
+
+    try:
+        result, url = await asyncio.to_thread(_run)
+    except Exception as exc:
+        await status.edit_text("Google login failed: " + str(exc))
+        return
+    await status.edit_text(
+        "Google login: " + result + "\n" + url + "\nNow send the SheerID link with /verify."
     )

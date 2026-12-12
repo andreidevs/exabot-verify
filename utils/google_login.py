@@ -1,0 +1,92 @@
+"""Sign in to Google inside the already-open SheerID browser."""
+import logging
+import time
+from typing import Optional
+
+from utils.account_line import totp_code
+from utils.sheerid_browser import human_pause
+
+logger = logging.getLogger(__name__)
+
+SIGNIN_URL = (
+    "https://accounts.google.com/signin/v2/identifier"
+    "?hl=en&flowName=GlifWebSignIn&flowEntry=ServiceLogin"
+)
+
+
+def login_google(page, email: str, password: str, totp_secret: str, solver=None) -> str:
+    """Log into Google. Returns 'ok', 'captcha', '2fa' or an error string."""
+    page.goto(SIGNIN_URL, wait_until="domcontentloaded", timeout=90000)
+    human_pause(1.0, 2.0)
+    _type_first(page, 'input[type="email"]', email)
+    _click_next(page)
+    human_pause(1.2, 2.2)
+    if not _type_first(page, 'input[type="password"]', password, timeout=20000):
+        return "password field not found"
+    _click_next(page)
+    human_pause(1.5, 2.5)
+    _maybe_solve_captcha(page, solver)
+    if totp_secret and _type_first(page, 'input[name="totpPin"], #totpPin', totp_code(totp_secret), timeout=15000):
+        _click_next(page)
+        human_pause(1.5, 2.5)
+    page.wait_for_timeout(2000)
+    url = page.url or ""
+    if "myaccount.google.com" in url or "google.com" in url and "signin" not in url:
+        logger.info("Google login finished: %s", url)
+        return "ok"
+    if "challenge" in url or "totp" in url:
+        return "2fa still required"
+    return "ok" if "accounts.google.com" not in url else "login did not finish: " + url
+
+
+def _type_first(page, selector: str, value: str, timeout: int = 15000) -> bool:
+    try:
+        loc = page.locator(selector).first
+        loc.wait_for(state="visible", timeout=timeout)
+        loc.click()
+        human_pause(0.2, 0.5)
+        loc.fill("")
+        loc.type(value, delay=80)
+        return True
+    except Exception as exc:
+        logger.info("Field %s not ready: %s", selector, exc)
+        return False
+
+
+def _click_next(page) -> None:
+    for selector in ("#identifierNext", "#passwordNext", "#totpNext", 'button:has-text("Next")'):
+        try:
+            btn = page.locator(selector).first
+            if btn.is_visible(timeout=1500):
+                btn.click()
+                return
+        except Exception:
+            continue
+
+
+def _maybe_solve_captcha(page, solver) -> None:
+    if solver is None:
+        return
+    try:
+        frame = page.locator('iframe[src*="recaptcha"]').first
+        if not frame.count():
+            return
+        src = frame.get_attribute("src") or ""
+        sitekey = ""
+        if "k=" in src:
+            sitekey = src.split("k=", 1)[1].split("&", 1)[0]
+        if not sitekey:
+            return
+        token = solver.solve_hcaptcha(sitekey=sitekey, page_url=page.url)
+        if not token:
+            return
+        page.evaluate(
+            """(token) => {
+                const el = document.querySelector('#g-recaptcha-response, textarea[name="g-recaptcha-response"]');
+                if (el) { el.value = token; el.innerHTML = token; }
+            }""",
+            token,
+        )
+        logger.info("Google captcha token written")
+    except Exception as exc:
+        logger.info("Google captcha step skipped: %s", exc)
