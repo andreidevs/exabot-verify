@@ -36,3 +36,4 @@ typing-extensions==4.12.2
 
 # Realistic fake data (names, addresses, etc.)
 Faker==33.1.0
+uiautomator==1.0.2
