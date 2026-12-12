@@ -96,6 +96,22 @@ def pick_viewport() -> Dict[str, int]:
     return dict(random.choice(VIEWPORT_OPTIONS))
 
 
+# Realistic Windows desktop profiles. One is chosen per attempt so the
+# fingerprint is not identical every run.
+DEVICE_PROFILES = [
+    {"cores": 4, "memory": 8, "gpu": "Intel(R) UHD Graphics 620", "w": 1366, "h": 768},
+    {"cores": 8, "memory": 8, "gpu": "Intel(R) UHD Graphics 630", "w": 1536, "h": 864},
+    {"cores": 8, "memory": 16, "gpu": "Intel(R) Iris(R) Xe Graphics", "w": 1920, "h": 1080},
+    {"cores": 12, "memory": 16, "gpu": "NVIDIA GeForce GTX 1650", "w": 1920, "h": 1080},
+    {"cores": 6, "memory": 8, "gpu": "AMD Radeon(TM) Graphics", "w": 1440, "h": 900},
+    {"cores": 16, "memory": 16, "gpu": "NVIDIA GeForce RTX 3060", "w": 2560, "h": 1440},
+]
+
+
+def pick_device_profile() -> Dict[str, int]:
+    return dict(random.choice(DEVICE_PROFILES))
+
+
 def timezone_for_region(region: str) -> str:
     raw = (region or "").strip()
     low = raw.lower()
@@ -240,8 +256,9 @@ IDENTITY_SCRIPT = r"""
     define('platform', () => navPlatform);
     define('language', () => 'en-US');
     define('languages', () => ['en-US', 'en']);
-    define('hardwareConcurrency', () => 8);
-    define('deviceMemory', () => 8);
+    const profile = window.__deviceProfile || { cores: 8, memory: 8, gpu: 'Intel(R) UHD Graphics 630' };
+    define('hardwareConcurrency', () => profile.cores || 8);
+    define('deviceMemory', () => profile.memory || 8);
     define('maxTouchPoints', () => 0);
     define('vendor', () => 'Google Inc.');
     // plugins: empty list is what a stock Chrome shows for PDF-only installs
@@ -265,7 +282,10 @@ IDENTITY_SCRIPT = r"""
       WebGLRenderingContext.prototype.getParameter = function (param) {
         // Typical Windows Chrome ANGLE renderer, not the Linux OpenGL one.
         if (param === 37445) return 'Google Inc. (Intel)';
-        if (param === 37446) return 'ANGLE (Intel, Intel(R) UHD Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)';
+        if (param === 37446) {
+          const gpu = (window.__deviceProfile && window.__deviceProfile.gpu) || 'Intel(R) UHD Graphics 630';
+          return 'ANGLE (Intel, ' + gpu + ' Direct3D11 vs_5_0 ps_5_0, D3D11)';
+        }
         return getParameter.call(this, param);
       };
     } catch (e) {}
@@ -325,7 +345,11 @@ class SheerIDBrowser:
         self.url = url
         self.headless = headless
         self.proxy = proxy
-        self.viewport = viewport or pick_viewport()
+        self.device_profile = pick_device_profile()
+        self.viewport = viewport or {
+            "width": self.device_profile["w"],
+            "height": self.device_profile["h"],
+        }
         self.timezone_id = timezone_id or "America/New_York"
         self._pw = None
         self._browser = None
@@ -401,9 +425,20 @@ class SheerIDBrowser:
             if use_windows_override:
                 context_kwargs["user_agent"] = win_ua
             self._context = self._browser.new_context(**context_kwargs)
+            import json as _json
+            profile_js = "window.__deviceProfile = " + _json.dumps(self.device_profile) + ";"
+            self._context.add_init_script(profile_js)
             # Must run on the context before new_page(), so every page starts
             # with the same UA-Data, platform and language.
             self._context.add_init_script(IDENTITY_SCRIPT)
+            logger.info(
+                "Device profile: viewport=%sx%s cores=%s memory=%s gpu=%s",
+                self.viewport["width"],
+                self.viewport["height"],
+                self.device_profile["cores"],
+                self.device_profile["memory"],
+                self.device_profile["gpu"],
+            )
             self.page = self._context.new_page()
             # Синхронизируем HTTP-заголовки sec-ch-ua-platform с Windows UA через CDP,
             # чтобы на проводе не уходила пара Windows UA + sec-ch-ua-platform="Linux".
