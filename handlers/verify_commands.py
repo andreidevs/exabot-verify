@@ -1121,13 +1121,13 @@ async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one, full_prep
-    play = await asyncio.to_thread(ensure_play_store_account)
-    onboard = await asyncio.to_thread(skip_google_one_onboarding)
-    await status.edit_text(status.text + "\n" + onboard if hasattr(status, "text") else onboard)
+    from utils.android_google_login import ensure_google_one, full_prep, skip_google_one_onboarding
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
-    await status.edit_text("Login step: " + login_result + "\n" + app_status + "\nStarting G1 script...")
+    onboard = await asyncio.to_thread(skip_google_one_onboarding)
+    await status.edit_text(
+        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\n" + onboard + "\nStarting G1 script..."
+    )
 
     # Run the Frida script
     script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
@@ -1248,10 +1248,13 @@ async def g1run_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: 
         await status.edit_text("Android login failed: " + str(exc))
         return
 
-    from utils.android_google_login import ensure_google_one
+    from utils.android_google_login import ensure_google_one, full_prep, skip_google_one_onboarding
     app_status = await asyncio.to_thread(ensure_google_one)
     prep = await asyncio.to_thread(full_prep)
-    await status.edit_text("Login step: " + login_result + "\n" + app_status + "\nStarting G1 script...")
+    onboard = await asyncio.to_thread(skip_google_one_onboarding)
+    await status.edit_text(
+        "Login step: " + login_result + "\n" + app_status + "\n" + prep + "\n" + onboard + "\nStarting G1 script..."
+    )
 
     script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
     script = os.path.join(script_dir, "g1stack.py")

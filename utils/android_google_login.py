@@ -98,6 +98,44 @@ class AndroidGoogleLogin:
             return True
         return False
 
+    def _dismiss_anr(self) -> bool:
+        """Закрывает системные ANR-диалоги (например, 'Pixel Launcher isn't responding')."""
+        closed = False
+        for selector in (
+            {"resourceId": "android:id/aerr_close"},
+            {"resourceId": "android:id/aerr_wait"},
+        ):
+            try:
+                if self._click_if_exists(**selector):
+                    logger.info("Закрыт системный ANR-диалог (%s)", selector["resourceId"])
+                    time.sleep(1)
+                    closed = True
+            except Exception:
+                pass
+        return closed
+
+    def _has_google_account(self, email: str) -> bool:
+        """Проверяет через dumpsys account, добавлен ли уже этот Google-аккаунт."""
+        try:
+            r = self._adb_device("shell", "dumpsys", "account", timeout=15)
+            needle = f"name={email.strip().lower()}, type=com.google"
+            return needle in (r.stdout or "").lower()
+        except Exception:
+            return False
+
+    def _wait_edit_text(self, timeout: int = 35) -> bool:
+        """Ждёт появления поля EditText, попутно закрывая системные ANR-диалоги."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self._dismiss_anr()
+            try:
+                if self.d(className="android.widget.EditText").exists:
+                    return True
+            except Exception:
+                pass
+            time.sleep(1)
+        return False
+
     def login(self, email: str, password: str, totp_secret: str = "") -> str:
         """Perform Google sign-in. Returns a short status string."""
         if not wait_for_boot(target=self.serial):
@@ -105,18 +143,37 @@ class AndroidGoogleLogin:
         if not self.serial:
             self.serial = ensure_adb_connected()
 
+        if self._has_google_account(email):
+            return f"already logged in as {email}"
+
+        # Разбудить экран и убрать системные ANR-диалоги перед стартом
+        try:
+            self.d.screen.on()
+        except Exception:
+            pass
+        self._dismiss_anr()
+
         # Открыть экран добавления аккаунта
         self._adb_device("shell", "am", "start", "-a", "android.settings.ADD_ACCOUNT_SETTINGS")
         time.sleep(3)
+        self._dismiss_anr()
 
-        # Tap Google
-        if not self._click_if_exists(textMatches="(?i)google"):
-            # fallback: first list item
+        # Нажать Google (ждём до 10 с, пока прогрузятся настройки)
+        google_tapped = False
+        for _ in range(10):
+            self._dismiss_anr()
+            if self._click_if_exists(textMatches="(?i)google"):
+                google_tapped = True
+                break
+            time.sleep(1)
+        if not google_tapped:
+            # Фолбэк: первый элемент списка
             self.d(className="android.widget.TextView", instance=0).click.wait()
         time.sleep(2)
 
-        # Email
-        self.d(className="android.widget.EditText").wait.exists(timeout=10000)
+        # Ввод email (ждём окончания 'Checking info...' до 35 с)
+        if not self._wait_edit_text(timeout=35):
+            return "email field did not appear (check noVNC :6080)"
         self.d(className="android.widget.EditText").set_text(email)
         time.sleep(1)
         if not (self._click_if_exists(textMatches=".*(?i)next.*") or
@@ -124,8 +181,9 @@ class AndroidGoogleLogin:
             self.d.press.enter()
         time.sleep(3)
 
-        # Password
-        self.d(className="android.widget.EditText").wait.exists(timeout=10000)
+        # Ввод пароля
+        if not self._wait_edit_text(timeout=35):
+            return "password field did not appear (check noVNC :6080 — account exists or captcha)"
         self.d(className="android.widget.EditText").set_text(password)
         time.sleep(1)
         if not (self._click_if_exists(textMatches=".*(?i)next.*") or
@@ -133,24 +191,59 @@ class AndroidGoogleLogin:
             self.d.press.enter()
         time.sleep(4)
 
-        # Optional TOTP
+        # Опциональный TOTP (если Google предложил offline Security code или выбор способа —
+        # переключаемся на Google Authenticator)
         if totp_secret:
             try:
                 from utils.account_line import totp_code
-                code = totp_code(totp_secret)
-                if self.d(className="android.widget.EditText").exists:
+                # Если уже на экране выбора способа входа — сразу выбираем Authenticator
+                if not (
+                    self._click_if_exists(textMatches="(?i).*authenticator.*")
+                    or self._click_if_exists(descriptionMatches="(?i).*authenticator.*")
+                ):
+                    is_offline_code = (
+                        self.d(resourceId="ootp-pin").exists
+                        or self.d(textMatches="(?i).*security code.*").exists
+                        or self.d(textMatches="(?i).*get your android.*").exists
+                    )
+                    if is_offline_code and (
+                        self._click_if_exists(textMatches="(?i).*try another way.*")
+                        or self._click_if_exists(descriptionMatches="(?i).*try another way.*")
+                    ):
+                        time.sleep(3)
+                        self._click_if_exists(textMatches="(?i).*authenticator.*") or self._click_if_exists(
+                            descriptionMatches="(?i).*authenticator.*"
+                        )
+                        time.sleep(3)
+                else:
+                    time.sleep(3)
+
+                if self._wait_edit_text(timeout=15):
+                    code = totp_code(totp_secret)
                     self.d(className="android.widget.EditText").set_text(code)
                     time.sleep(1)
-                    self.d.press.enter()
-                    time.sleep(3)
+                    if not (self._click_if_exists(textMatches=".*(?i)next.*") or
+                            self._click_if_exists(descriptionMatches=".*(?i)next.*")):
+                        self.d.press.enter()
+                    time.sleep(4)
             except Exception as exc:
                 logger.info("TOTP skipped: %s", exc)
 
-        # Закрыть стандартные экраны после входа
-        for pattern in ("(?i)don't sync", "(?i)don't turn on", "(?i)i agree", "(?i)more", "(?i)accept", "(?i)skip"):
-            self._click_if_exists(textMatches=pattern)
-            time.sleep(1)
+        # Закрыть стандартные экраны после входа (I agree → загрузка → MORE → ACCEPT)
+        patterns = ("(?i)don't sync", "(?i)don't turn on", "(?i)i agree", "(?i)more", "(?i)accept", "(?i)skip")
+        for _ in range(3):
+            clicked_any = False
+            for pattern in patterns:
+                self._dismiss_anr()
+                if self._click_if_exists(textMatches=pattern):
+                    clicked_any = True
+                    time.sleep(2)
+            if self._has_google_account(email) and not clicked_any:
+                break
+            time.sleep(2)
 
+        if self._has_google_account(email):
+            return f"logged in as {email}"
         return "login sequence finished (check noVNC :6080 if captcha/2FA remains)"
 
 
@@ -190,47 +283,84 @@ def ensure_google_one(timeout=180) -> str:
     return "install failed: " + (inst.stdout or inst.stderr or "")[:300]
 
 
-def skip_google_one_onboarding(max_steps=8) -> str:
-    """Tap through Google One first-run screens (Get started, Next, Skip, etc.)."""
-    labels = (
-        "Get started", "Get Started", "Next", "Continue",
-        "Skip", "I agree", "Accept", "OK", "Got it",
-        "Not now", "No thanks", "Later", "Done",
+def skip_google_one_onboarding(max_steps: int = 12) -> str:
+    """Запускает Google One и автоматически проходит экраны первичного онбординга."""
+    if Device is None:
+        return "onboarding skipped: uiautomator not installed"
+
+    serial = ensure_adb_connected()
+    adb_prefix = ["-s", serial] if serial else []
+    pkg = "com.google.android.apps.subscriptions.red"
+
+    # Запустить приложение, чтобы экраны онбординга реально появились на экране
+    _adb(*adb_prefix, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1", timeout=20)
+    time.sleep(4)
+
+    d = Device(serial) if serial else Device()
+    patterns = (
+        "(?i)^get started$",
+        "(?i)^continue$",
+        "(?i)^next$",
+        "(?i)^skip$",
+        "(?i)^i agree$",
+        "(?i)^accept$",
+        "(?i)^got it$",
+        "(?i)^ok$",
+        "(?i)^not now$",
+        "(?i)^no thanks$",
+        "(?i)^later$",
+        "(?i)^done$",
+        "(?i)^while using the app$",
+        "(?i)^allow$",
+        "(?i)^dismiss$",
+        "(?i)^close$",
     )
+    resource_ids = (
+        f"{pkg}:id/get_started_button",
+        "android:id/aerr_close",
+    )
+
     tapped = 0
+    empty_rounds = 0
     for _ in range(max_steps):
-        # dump UI and look for buttons
-        r = _adb("shell", "uiautomator", "dump", "/sdcard/uidump.xml")
-        xml = _adb("shell", "cat", "/sdcard/uidump.xml").stdout or ""
-        hit = None
-        for lab in labels:
-            if f'text="{lab}"' in xml or f"text='{lab}'" in xml:
-                hit = lab
-                break
-        if not hit:
-            break
-        # click by text via uiautomator Device if available
-        try:
-            from uiautomator import Device
-            d = Device()
-            el = d(text=hit)
-            if el.exists:
-                el.click()
-                tapped += 1
-                time.sleep(1.5)
-                continue
-        except Exception:
-            pass
-        # fallback: coordinate tap from xml bounds
-        import re
-        m = re.search(rf'text="{re.escape(hit)}"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml)
-        if m:
-            x1, y1, x2, y2 = map(int, m.groups())
-            _adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
-            tapped += 1
-            time.sleep(1.5)
+        clicked = False
+        for rid in resource_ids:
+            try:
+                el = d(resourceId=rid)
+                if el.exists:
+                    el.click.wait()
+                    tapped += 1
+                    clicked = True
+                    time.sleep(2)
+                    break
+            except Exception:
+                pass
+        if clicked:
+            empty_rounds = 0
+            continue
+
+        for pat in patterns:
+            try:
+                el = d(textMatches=pat)
+                if not el.exists:
+                    el = d(descriptionMatches=pat)
+                if el.exists:
+                    el.click.wait()
+                    tapped += 1
+                    clicked = True
+                    time.sleep(2)
+                    break
+            except Exception:
+                pass
+
+        if clicked:
+            empty_rounds = 0
         else:
-            break
+            empty_rounds += 1
+            if empty_rounds >= 2:
+                break
+            time.sleep(2)
+
     return f"onboarding taps: {tapped}"
 
 
