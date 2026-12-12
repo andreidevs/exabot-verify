@@ -36,6 +36,8 @@ FAMILY_POOLS = {
         "pools": (["g1.2tb.ai.3months_eft"]
                   + ["g1.2tb.ai.3months_eft.%d" % i for i in range(1, 31)]),
         "period": "P3M",
+        "fast_sku": "g1.2tb.ai.3months_eft",
+        "fast_offer": "eft-3months",
         "label": "3-month (Xiaomi promo)",
     },
     "pixel": {
@@ -43,6 +45,8 @@ FAMILY_POOLS = {
         "pools": (["g1.2tb.ai.6months_eft"]
                   + ["g1.2tb.ai.6months_eft.%d" % i for i in range(1, 27)]),
         "period": "P6M",
+        "fast_sku": "g1.2tb.ai.6months_eft",
+        "fast_offer": "eft-6months",
         "label": "6-month (Pixel promo)",
     },
 }
@@ -216,6 +220,9 @@ def main():
     ap.add_argument("--serial", default="", help="adb serial (e.g. android:5555)")
     ap.add_argument("--family", default="auto", choices=["auto", "xiaomi", "pixel"])
     ap.add_argument("--dry", action="store_true", help="scan only, never launch checkout")
+    ap.add_argument("--fast", action="store_true", help="skip SKU pool scan and go straight to the family's base $0 offer")
+    ap.add_argument("--sku", default="", help="explicit SKU to buy directly (skips pool scan)")
+    ap.add_argument("--offer", default="", help="explicit offerId to prefer with --sku")
     ap.add_argument("--check", action="store_true", help="environment self-check only")
     ap.add_argument("--password", default="", help="Play purchase password/PIN if asked")
     ap.add_argument("--wait", type=int, default=90, help="seconds to wait for billing queries")
@@ -259,56 +266,73 @@ def main():
     U.step("family=" + family + " -> " + spec["label"]
            + " (" + str(len(spec["pools"])) + " pools + subs_variant)")
 
-    skus = list(spec["pools"]) + EXTRA_SKUS
     cur = G.expiry()
     result["expiry_before"] = cur[2] if cur else None
     U.note("account: " + (U.current_account() or "?")
            + "   current expiry: " + G.fmt_exp(cur))
 
-    pid = U.launch_app()
-    if not pid:
-        emit(result)
-        U._die("Google One did not start")
+    direct_sku = (a.sku or "").strip()
+    direct_offer = (a.offer or "").strip()
+    if a.fast and not direct_sku:
+        direct_sku = spec["fast_sku"]
+        direct_offer = direct_offer or spec["fast_offer"]
 
-    res = U.run_batch_stack(pid, skus=skus, wait=max(a.wait, 60), list_only=True)
-    offers = res.get("offers") or []
-    zero = [o for o in offers if str(o.get("micros")) == "0"]
-    result["zero_offers"] = len(zero)
-    U.note("scanned " + str(len(skus)) + " SKUs -> " + str(len(offers))
-           + " offers, " + str(len(zero)) + " at $0")
-    for o in offers:
-        U.note("  " + str(o.get("product")) + " / " + str(o.get("id"))
-               + " -> " + str(o.get("fmt") or o.get("micros"))
-               + " (" + str(o.get("period")) + ")")
+    if direct_sku and not a.dry:
+        best = {
+            "product": direct_sku,
+            "id": direct_offer or None,
+            "period": spec["period"],
+        }
+        result["zero_offers"] = 1
+        U.ok("direct checkout (skipping pool scan): " + direct_sku
+             + (" / " + direct_offer if direct_offer else ""))
+    else:
+        skus = list(spec["pools"]) + EXTRA_SKUS
+        pid = U.launch_app()
+        if not pid:
+            emit(result)
+            U._die("Google One did not start")
 
-    best = pick_offer(offers, family)
-    if a.dry:
-        result["status"] = "dry_scan"
-        if best:
-            result["sku"] = best.get("product")
-            result["offer_id"] = best.get("id")
-            result["period"] = best.get("period")
-        emit(result)
-        return 0
+        res = U.run_batch_stack(pid, skus=skus, wait=max(a.wait, 60), list_only=True)
+        offers = res.get("offers") or []
+        zero = [o for o in offers if str(o.get("micros")) == "0"]
+        result["zero_offers"] = len(zero)
+        U.note("scanned " + str(len(skus)) + " SKUs -> " + str(len(offers))
+               + " offers, " + str(len(zero)) + " at $0")
+        for o in offers:
+            U.note("  " + str(o.get("product")) + " / " + str(o.get("id"))
+                   + " -> " + str(o.get("fmt") or o.get("micros"))
+                   + " (" + str(o.get("period")) + ")")
 
-    if not best:
-        result["status"] = "no_zero_offers"
-        emit(result)
-        U.warn("no $0 offer matched the " + family + " family - nothing purchased")
-        return 1
+        best = pick_offer(offers, family)
+        if a.dry:
+            result["status"] = "dry_scan"
+            if best:
+                result["sku"] = best.get("product")
+                result["offer_id"] = best.get("id")
+                result["period"] = best.get("period")
+            emit(result)
+            return 0
+
+        if not best:
+            result["status"] = "no_zero_offers"
+            emit(result)
+            U.warn("no $0 offer matched the " + family + " family - nothing purchased")
+            return 1
+
+        U.ok("selected: " + str(best.get("product")) + " / " + str(best.get("id"))
+             + " (" + str(best.get("period")) + ")")
 
     result["sku"] = best.get("product")
     result["offer_id"] = best.get("id")
     result["period"] = best.get("period")
-    U.ok("selected: " + str(best.get("product")) + " / " + str(best.get("id"))
-         + " (" + str(best.get("period")) + ")")
 
-    # Re-launch Google One before checkout: the scan PID may have died/restarted after detach.
+    # Launch a fresh Google One process before checkout so Frida always attaches to a live PID.
     pid = U.launch_app()
     if not pid:
         result["status"] = "launch_failed"
         emit(result)
-        U._die("Google One did not restart before checkout")
+        U._die("Google One did not start before checkout")
 
     br = buy_offer(pid, best.get("product"), best.get("id"), max(a.wait, 60))
     launched = br.get("launched") or {}

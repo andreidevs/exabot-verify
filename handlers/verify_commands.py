@@ -1483,8 +1483,11 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         tokens = parts[1:] if parts and parts[0].startswith("/") else parts
 
     dry = False
+    fast = False
     force = False
     pin_override = ""
+    sku_override = ""
+    offer_override = ""
     positional = []
     idx = 0
     while idx < len(tokens):
@@ -1492,6 +1495,8 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
         low = tok.lower()
         if low in ("--dry", "--scan", "-n", "--dry-run"):
             dry = True
+        elif low in ("--fast", "--direct"):
+            fast = True
         elif low in ("--force", "-f"):
             force = True
         elif low in ("--pin", "--password"):
@@ -1502,6 +1507,18 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
             pin_override = tok.split("=", 1)[1]
         elif low.startswith("--password="):
             pin_override = tok.split("=", 1)[1]
+        elif low == "--sku":
+            if idx + 1 < len(tokens):
+                sku_override = tokens[idx + 1]
+                idx += 1
+        elif low.startswith("--sku="):
+            sku_override = tok.split("=", 1)[1]
+        elif low == "--offer":
+            if idx + 1 < len(tokens):
+                offer_override = tokens[idx + 1]
+                idx += 1
+        elif low.startswith("--offer="):
+            offer_override = tok.split("=", 1)[1]
         elif not tok.startswith("-"):
             positional.append(tok)
         idx += 1
@@ -1509,12 +1526,11 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
     account = parse_account_line(positional[0]) if positional else None
     if not account:
         await update.message.reply_text(
-            "Format: /g1promo email:password:2fa_secret [device] [--dry] [--pin <pin>] [--force]\n"
-            "Example: /g1promo user@gmail.com:password:BASE32SECRET Xiaomi17ProMax --dry\n\n"
-            "Spoofs the Android device, logs into Google & Play Store, scans device-brand "
-            "$0 Google One promo pools, and activates a free trial.\n"
-            "Flags: --dry (scan only), --pin <pin> (Play purchase PIN override; defaults to account password), "
-            "--force (re-run even if account already activated a promo)."
+            "Format: /g1promo email:password:2fa_secret [device] [--fast] [--dry] [--pin <pin>] [--force]\n"
+            "Example: /g1promo user@gmail.com:password:BASE32SECRET Xiaomi17ProMax --fast\n\n"
+            "Spoofs the Android device, logs into Google & Play Store, and activates a $0 Google One trial.\n"
+            "Flags: --fast (skip 32-SKU scan, jump straight to base 3m/6m offer), --dry (scan only), "
+            "--sku <sku> [--offer <id>], --pin <pin> (Play PIN override), --force (ignore used ledger)."
         )
         return
 
@@ -1606,11 +1622,17 @@ async def g1promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db
                 return
 
             serial = (os.environ.get("ANDROID_ADB_HOST") or DEFAULT_ADB_TARGET or "").strip()
-            cmd = [sys.executable, script, "--family", family, "--wait", "120"]
+            cmd = [sys.executable, script, "--family", family, "--wait", "60" if (fast or sku_override) else "120"]
             if serial:
                 cmd.extend(["--serial", serial])
             if dry:
                 cmd.append("--dry")
+            if fast:
+                cmd.append("--fast")
+            if sku_override:
+                cmd.extend(["--sku", sku_override])
+            if offer_override:
+                cmd.extend(["--offer", offer_override])
 
             sub_env = dict(os.environ)
             if purchase_password:

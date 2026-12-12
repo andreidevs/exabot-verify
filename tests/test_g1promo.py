@@ -594,6 +594,24 @@ class G1PromoCommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--serial") + 1], "android:5555")
         self.assertEqual(m_sub.call_args[1]["env"]["G1_PURCHASE_PASSWORD"], "mysecret")
 
+    def test_fast_flag_skips_scan_and_uses_60s_wait(self):
+        u, ctx = self._update(["user@gmail.com:pass123:JBSWY3DPEHPK3PXP", "Xiaomi17ProMax", "--fast"])
+        sub_out = (
+            'G1PROMO_RESULT={"family":"xiaomi","status":"subscribed","sku":"g1.2tb.ai.3months_eft",'
+            '"offer_id":"eft-3months","period":"P3M","zero_offers":1,'
+            '"expiry_before":null,"expiry_after":"2027-03-12"}\n'
+        )
+        with mock.patch("utils.android_google_login.login_google", return_value="ok"), \
+             mock.patch("utils.android_google_login.login_play_store", return_value="ok"), \
+             mock.patch("utils.android_google_login.ensure_google_one", return_value="ok"), \
+             mock.patch("utils.android_google_login.full_prep", return_value="ok"), \
+             mock.patch("subprocess.run", return_value=FakeResult(stdout=sub_out, returncode=0)) as m_sub:
+            asyncio.run(g1promo_command(u, ctx, db=None))
+        cmd = m_sub.call_args[0][0]
+        self.assertIn("--fast", cmd)
+        self.assertEqual(cmd[cmd.index("--wait") + 1], "60")
+        self.assertIn("promo activated", u.message.edits[-1].lower())
+
     def test_bot_registers_g1promo_and_spoof(self):
         app = Application.builder().token("123456:TEST-TOKEN").build()
         register_handlers(app, object())
