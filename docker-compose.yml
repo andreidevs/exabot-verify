@@ -111,5 +111,22 @@ services:
         max-size: "10m"
         max-file: "3"
 
+
+  android:
+    image: budtmo/docker-android:emulator_11.0
+    container_name: exabot-android
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/kvm
+    ports:
+      - "6080:6080"   # noVNC
+      - "5555:5555"   # ADB
+    environment:
+      - EMULATOR_DEVICE=Samsung Galaxy S10
+      - WEB_VNC=true
+    shm_size: "2gb"
+    # Requires KVM on the host. If KVM is unavailable the container will fail to start.
+
 volumes:
   mysql_data:

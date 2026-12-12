@@ -26,10 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     xvfb \
     xauth \
+    android-tools-adb \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt frida==16.5.9
 
 # Download Chromium for Playwright.
 RUN playwright install chromium
