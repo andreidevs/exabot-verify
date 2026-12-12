@@ -219,6 +219,20 @@ class G1PromoScriptTests(unittest.TestCase):
                     self.assertIn("forward", mock_run.call_args[0][0])
 
     def test_confirm_zero_multilang_and_paid_guard(self):
+        # Real Play Store trial sheet ("3-month trial" + "You won't be charged" + post-trial KZT + "Buy")
+        with mock.patch.object(
+            ultra0_opt,
+            "screen_text",
+            return_value=(
+                "Google AI Pro (5 TB) Starting today 3-month trial Starting Mar 12, 2027 "
+                "KZT\u00a09,990.00/month You won't be charged if you cancel before Mar 12, 2027 Visa-3551 Buy"
+            ),
+        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+             mock.patch("time.sleep"):
+            res = ultra0_opt.confirm_zero(wait=4)
+            self.assertTrue(res["confirmed"])
+            self.assertIn("Buy", m_tap.call_args[0])
+
         # EN free trial with post-trial price -> safe to confirm
         with mock.patch.object(
             ultra0_opt, "screen_text", return_value="Google One Free trial 3 months. Then $19.99/month. Subscribe"

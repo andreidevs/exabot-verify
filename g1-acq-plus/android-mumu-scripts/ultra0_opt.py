@@ -1928,7 +1928,10 @@ def confirm_zero(wait=45, password="") -> dict:
     step("检查收银台金额（只在 0 元时确认）")
     out = {"price": None, "confirmed": False, "ineligible": False,
            "needs_password": False, "needs_payment_method": False, "text": ""}
-    _sub_btns = ("订阅", "Subscribe", "Start free trial", "Подписаться", "Начать пробный период")
+    _sub_btns = (
+        "订阅", "Subscribe", "Start free trial", "Buy",
+        "Подписаться", "Начать пробный период", "Купить",
+    )
     for _ in range(max(3, wait // 2)):
         text = screen_text()
         if not text:
@@ -1974,12 +1977,17 @@ def confirm_zero(wait=45, password="") -> dict:
             bool(re.search(r"免费试用\s*\d+\s*(个月|年)", text))
             or "free trial" in low
             or bool(re.search(r"\bfree\s+for\s+\d+", low))
+            or bool(re.search(r"\b\d+-(?:day|week|month|year)\s+(?:free\s+)?trial\b", low))
+            or "you won't be charged" in low
+            or "you will not be charged" in low
+            or "средства не будут списаны" in low
             or bool(re.search(r"бесплатн\w*\s+(пробн\w*|период|подписк\w*|\d+\s*(мес|год))", low))
         )
-        # 通用金额：JP¥2,900 / $650.00 / ¥650 / HK$78 / 1 990 ₽ / 199 RUB / ₹130 / ₺99
+        # 通用金额：JP¥2,900 / $650.00 / ¥650 / HK$78 / 1 990 ₽ / KZT 9,990.00 / 199 RUB / ₹130 / ₺99
         m = (
             re.search(r"(?:[A-Z]{1,3}\s?)?[¥$€£₽₹₩₺₴₸]\s?(\d[\d\s\u00a0.,]*)", text)
-            or re.search(r"(\d[\d\s\u00a0.,]*)\s*(?:₽|(?:руб\.?|RUB|USD|EUR|TRY|INR)(?!\w))", text, re.I)
+            or re.search(r"\b(?:KZT|USD|EUR|RUB|TRY|INR|GBP|CAD|AUD)\s*(\d[\d\s\u00a0.,]*)", text, re.I)
+            or re.search(r"(\d[\d\s\u00a0.,]*)\s*(?:₽|(?:руб\.?|KZT|RUB|USD|EUR|TRY|INR)(?!\w))", text, re.I)
             or re.search(r"(\d[\d.,]*)\s*(?:/|per)\s*(?:month|mo|year|yr|月|мес|год)", text, re.I)
         )
         payable = (
