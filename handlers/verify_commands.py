@@ -1106,6 +1106,77 @@ async def glogin_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db:
 
 
 
+
+async def g1login_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
+    """Login Google account into the Docker Android emulator, then run the G1 script."""
+    if await reject_group_command(update):
+        return
+    raw = " ".join(context.args or []).strip()
+    if not raw and update.message and update.message.text:
+        raw = update.message.text
+    from utils.account_line import parse_account_line
+    from utils.android_google_login import login_google as android_login
+    import subprocess, os, sys
+
+    account = parse_account_line(raw)
+    if not account:
+        await update.message.reply_text(
+            "Format: /g1login email:password:2fa_secret\n"
+            "Example: /g1login name@gmail.com:password:BASE32SECRET\n\n"
+            "Logs into the Android emulator (Docker) and runs the SKU script.\n"
+            "CapSolver is used if a captcha appears (configure CAPSOLVER_API_KEY)."
+        )
+        return
+
+    status = await update.message.reply_text(
+        "Logging into Android emulator as " + account["email"] + "..."
+    )
+
+    def _do_login():
+        return android_login(
+            account["email"],
+            account["password"],
+            account.get("totp_secret") or "",
+        )
+
+    try:
+        login_result = await asyncio.to_thread(_do_login)
+    except Exception as exc:
+        await status.edit_text("Android login failed: " + str(exc))
+        return
+
+    await status.edit_text("Login step: " + login_result + "\nStarting G1 script...")
+
+    # Run the Frida script
+    script_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "g1-acq-plus", "android-mumu-scripts")
+    script = os.path.join(script_dir, "g1stack.py")
+    if not os.path.isfile(script):
+        await status.edit_text("Script not found after login: " + script)
+        return
+
+    def _run():
+        proc = subprocess.run(
+            [sys.executable, script, "--batch"],
+            cwd=script_dir,
+            capture_output=True,
+            text=True,
+            timeout=360,
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return proc.returncode, out[-3800:]
+
+    try:
+        code, output = await asyncio.to_thread(_run)
+    except Exception as exc:
+        await status.edit_text("Script failed: " + str(exc))
+        return
+
+    msg = "Done (script exit " + str(code) + "):\n" + (output.strip() or "(no output)")
+    if len(msg) > 4000:
+        msg = msg[:4000] + "\n...truncated"
+    await status.edit_text(msg)
+
+
 async def g1script_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: Database):
     """Run the G1 Frida SKU script on the already-logged-in Android account."""
     if await reject_group_command(update):

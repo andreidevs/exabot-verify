@@ -29,6 +29,11 @@ def wait_for_boot(timeout=180):
 
 
 def login_google(email: str, password: str, totp_secret: str = "") -> str:
+    """Open Add Account and type credentials.
+
+    If a reCAPTCHA appears, CapSolver can be used when CAPSOLVER_API_KEY is set.
+    Full automatic solving of Android UI captchas is limited; check noVNC :6080.
+    """
     """Open Add Account and type credentials. Returns status string."""
     if not wait_for_boot():
         return "emulator not ready"
