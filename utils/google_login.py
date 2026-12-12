@@ -17,21 +17,50 @@ SIGNIN_URL = (
 def login_google(page, email: str, password: str, totp_secret: str, solver=None) -> str:
     """Log into Google. Returns 'ok', 'captcha', '2fa' or an error string."""
     page.goto(SIGNIN_URL, wait_until="domcontentloaded", timeout=90000)
-    human_pause(1.0, 2.0)
-    _type_first(page, 'input[type="email"]', email)
-    _click_next(page)
-    human_pause(1.2, 2.2)
-    if not _type_first(page, 'input[type="password"]', password, timeout=20000):
-        return "password field not found"
-    _click_next(page)
+    human_pause(1.2, 2.0)
+
+    # Email step
+    if not _type_first(page, 'input[type="email"], input[name="identifier"]', email, timeout=20000):
+        return "email field not found"
+    if not _click_next(page):
+        return "next button not found after email"
     human_pause(1.5, 2.5)
+
+    # Wait for password field or challenge
+    password_ok = False
+    for _ in range(8):
+        if _type_first(page, 'input[type="password"], input[name="Passwd"]', password, timeout=3000):
+            password_ok = True
+            break
+        # Check for captcha / challenge
+        url = page.url or ""
+        if "challenge" in url or "captcha" in url.lower():
+            _maybe_solve_captcha(page, solver)
+            human_pause(1.0, 1.5)
+            continue
+        human_pause(0.8, 1.2)
+
+    if not password_ok:
+        url = page.url or ""
+        return f"password field not found (url={url[:120]})"
+
+    if not _click_next(page):
+        return "next button not found after password"
+    human_pause(1.8, 2.5)
     _maybe_solve_captcha(page, solver)
-    if totp_secret and _type_first(page, 'input[name="totpPin"], #totpPin', totp_code(totp_secret), timeout=15000):
-        _click_next(page)
-        human_pause(1.5, 2.5)
-    page.wait_for_timeout(2000)
+
+    # 2FA
+    if totp_secret:
+        for _ in range(5):
+            if _type_first(page, 'input[name="totpPin"], #totpPin, input[type="tel"]', totp_code(totp_secret), timeout=4000):
+                _click_next(page)
+                human_pause(1.5, 2.2)
+                break
+            human_pause(0.8, 1.0)
+
+    page.wait_for_timeout(2500)
     url = page.url or ""
-    if "myaccount.google.com" in url or "google.com" in url and "signin" not in url:
+    if "myaccount.google.com" in url or ("google.com" in url and "signin" not in url and "accounts.google.com" not in url):
         logger.info("Google login finished: %s", url)
         return "ok"
     if "challenge" in url or "totp" in url:
@@ -53,15 +82,26 @@ def _type_first(page, selector: str, value: str, timeout: int = 15000) -> bool:
         return False
 
 
-def _click_next(page) -> None:
-    for selector in ("#identifierNext", "#passwordNext", "#totpNext", 'button:has-text("Next")'):
+def _click_next(page) -> bool:
+    selectors = (
+        "#identifierNext",
+        "#passwordNext",
+        "#totpNext",
+        'button:has-text("Next")',
+        'button:has-text("Далее")',
+        'div[role="button"]:has-text("Next")',
+        'div[role="button"]:has-text("Далее")',
+        '[jsname="LgbsSe"]',
+    )
+    for selector in selectors:
         try:
             btn = page.locator(selector).first
-            if btn.is_visible(timeout=1500):
+            if btn.is_visible(timeout=1200):
                 btn.click()
-                return
+                return True
         except Exception:
             continue
+    return False
 
 
 def _maybe_solve_captcha(page, solver) -> None:
