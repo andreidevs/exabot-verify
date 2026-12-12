@@ -162,3 +162,27 @@ def login_google(email: str, password: str, totp_secret: str = "") -> str:
     except Exception as exc:
         logger.exception("Android login failed")
         return f"error: {exc}"
+
+
+def ensure_google_one(timeout=120) -> str:
+    """Install Google One if missing. Returns status."""
+    pkg = "com.google.android.apps.subscriptions.red"
+    r = _adb("shell", "pm", "path", pkg)
+    if "package:" in (r.stdout or ""):
+        return "Google One already installed"
+
+    # Try to open Play Store search for Google One
+    _adb("shell", "am", "start", "-a", "android.intent.action.VIEW",
+         "-d", "market://details?id=" + pkg)
+    time.sleep(5)
+    # Fallback: try to install via pm if an apk is present
+    apk = "/data/local/tmp/google-one.apk"
+    r = _adb("shell", "ls", apk)
+    if "No such file" not in (r.stderr or "") and "No such file" not in (r.stdout or ""):
+        _adb("shell", "pm", "install", "-r", apk)
+        time.sleep(3)
+        r = _adb("shell", "pm", "path", pkg)
+        if "package:" in (r.stdout or ""):
+            return "Google One installed from /data/local/tmp/google-one.apk"
+
+    return "Google One not installed. Open noVNC :6080 and install it from Play Store, then retry."
