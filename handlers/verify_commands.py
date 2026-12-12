@@ -1430,6 +1430,7 @@ def _format_promo_output(code: int, output: str, profile: Optional[str] = None) 
             "needs_payment_method": "💳 Trial is eligible ($0), but Google Play requires adding a payment method (card/PayPal) to this account",
             "ineligible": "⚠️ Account is not eligible for this free trial",
             "needs_password": "🔐 Google Play asked for purchase password/PIN — re-run with --pin <pin>",
+            "unverified": "⚠️ Subscribe was clicked, but no active subscription appeared in Play library.db yet — check screen/log below",
             "not_confirmed": "⚠️ Checkout was not confirmed at $0 — aborted safely",
             "launch_failed": "❌ Failed to launch Google Play checkout",
             "unknown_family": "❌ Could not detect device family (pass a Xiaomi or Pixel profile)",

@@ -359,15 +359,26 @@ def main():
         emit(result)
         return 1
 
-    time.sleep(10)
-    U.handle_verify(password=purchase_password)
     time.sleep(5)
-    new = G.expiry()
+    U.handle_verify(password=purchase_password)
+    new = None
+    for _ in range(4):
+        time.sleep(5)
+        new = G.expiry()
+        if new and (not cur or new[2] != cur[2]):
+            break
+        U.handle_verify(password=purchase_password)
     result["expiry_after"] = new[2] if new else None
-    result["status"] = "subscribed"
+    if new and (not cur or new[2] != cur[2]):
+        result["status"] = "subscribed"
+        emit(result)
+        U.ok("expiry before: " + G.fmt_exp(cur) + "  ->  after: " + G.fmt_exp(new))
+        return 0
+    result["status"] = "unverified"
     emit(result)
-    U.ok("expiry before: " + G.fmt_exp(cur) + "  ->  after: " + G.fmt_exp(new))
-    return 0
+    U.warn("checkout tapped, but library.db still shows no new expiry (screen: "
+           + (U.screen_text()[:180] or "empty") + ")")
+    return 1
 
 
 if __name__ == "__main__":

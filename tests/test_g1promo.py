@@ -219,19 +219,31 @@ class G1PromoScriptTests(unittest.TestCase):
                     self.assertIn("forward", mock_run.call_args[0][0])
 
     def test_confirm_zero_multilang_and_paid_guard(self):
-        # Real Play Store trial sheet ("3-month trial" + "You won't be charged" + post-trial KZT + "Buy")
-        with mock.patch.object(
-            ultra0_opt,
-            "screen_text",
-            return_value=(
-                "Google AI Pro (5 TB) Starting today 3-month trial Starting Mar 12, 2027 "
-                "KZT\u00a09,990.00/month You won't be charged if you cancel before Mar 12, 2027 Visa-3551 Buy"
-            ),
-        ), mock.patch.object(ultra0_opt, "tap_button_exact", return_value=True) as m_tap, \
+        # Real 2-step Play Store trial sheet (step 1: "Buy" -> step 2: "Subscribe")
+        step1 = (
+            "Google AI Pro (5 TB) Starting today 3-month trial Starting Mar 12, 2027 "
+            "KZT\u00a09,990.00/month You won't be charged if you cancel before Mar 12, 2027 Visa-3551 Buy"
+        )
+        step2 = (
+            "Starting today 3-month free trial Starting Mar 12, 2027 "
+            "KZT\u00a09,990.00/month You won't be charged if you cancel before Mar 12, 2027 Visa-3551 Subscribe"
+        )
+        tap_calls = []
+
+        def _fake_tap(*labels):
+            tap_calls.append(labels)
+            if len(tap_calls) == 1:
+                return False  # no Subscribe on step 1
+            if len(tap_calls) == 2:
+                return "Buy" in labels  # tap Buy on step 1
+            return "Subscribe" in labels  # tap Subscribe on step 2
+
+        with mock.patch.object(ultra0_opt, "screen_text", side_effect=[step1, step2]), \
+             mock.patch.object(ultra0_opt, "tap_button_exact", side_effect=_fake_tap), \
              mock.patch("time.sleep"):
-            res = ultra0_opt.confirm_zero(wait=4)
+            res = ultra0_opt.confirm_zero(wait=6)
             self.assertTrue(res["confirmed"])
-            self.assertIn("Buy", m_tap.call_args[0])
+            self.assertEqual(len(tap_calls), 3)
 
         # EN free trial with post-trial price -> safe to confirm
         with mock.patch.object(

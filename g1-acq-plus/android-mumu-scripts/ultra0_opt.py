@@ -1938,10 +1938,8 @@ def confirm_zero(wait=45, password="") -> dict:
     step("检查收银台金额（只在 0 元时确认）")
     out = {"price": None, "confirmed": False, "ineligible": False,
            "needs_password": False, "needs_payment_method": False, "text": ""}
-    _sub_btns = (
-        "订阅", "Subscribe", "Start free trial", "Buy",
-        "Подписаться", "Начать пробный период", "Купить",
-    )
+    _final_btns = ("订阅", "Subscribe", "Start free trial", "Подписаться", "Начать пробный период")
+    _step1_btns = ("Buy", "Купить")
     for _ in range(max(3, wait // 2)):
         text = screen_text()
         if not text:
@@ -2006,6 +2004,8 @@ def confirm_zero(wait=45, password="") -> dict:
             or re.search(r"(к оплате|списание)\s+сегодня", low)
         )
 
+        is_zero_ok = False
+        zero_note = ""
         if m:
             out["price"] = m.group(0).strip()
             num_clean = re.sub(r"[\s\u00a0,]", "", m.group(1)).strip(".")
@@ -2014,24 +2014,27 @@ def confirm_zero(wait=45, password="") -> dict:
             except Exception:
                 amount = -1
             if amount == 0:
-                if tap_button_exact(*_sub_btns):
-                    out["confirmed"] = True
-                    ok("已确认 0 元订阅")
-                    return out
+                is_zero_ok = True
+                zero_note = "已确认 0 元订阅"
             elif free and not payable:
-                # 页面同时显示"免费试用 12 个月"和试用结束后的价格 —— 首期仍是 0
-                if tap_button_exact(*_sub_btns):
-                    out["confirmed"] = True
-                    ok(f"已确认免费试用（试用后 {out['price']}）")
-                    return out
+                is_zero_ok = True
+                zero_note = f"已确认免费试用（试用后 {out['price']}）"
             else:
                 warn(f"当前金额 {out['price']} 不是 0 元，不点确认")
                 return out
         elif free:
-            if tap_button_exact(*_sub_btns):
+            is_zero_ok = True
+            zero_note = "已确认免费试用"
+
+        if is_zero_ok:
+            if tap_button_exact(*_final_btns):
                 out["confirmed"] = True
-                ok("已确认免费试用")
+                ok(zero_note)
                 return out
+            if tap_button_exact(*_step1_btns):
+                note("已点第一步 Buy，等待 Subscribe 确认按钮…")
+                time.sleep(3)
+                continue
         time.sleep(2)
     warn("没有检测到收银台（可能这个号已经订阅过）")
     return out
