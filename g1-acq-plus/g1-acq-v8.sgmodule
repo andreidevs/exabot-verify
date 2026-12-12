@@ -1,0 +1,14 @@
+#!name=G1 ACQ Plus v9.7.0 (土区三折 30TB 新SKU & 5x 20TB & TXT日志导出)
+#!desc=v9.7.0：已替换最新土区～三折～ 30TB 存活 SKU（Google One App: com.google.one.30tb.m / Google App: com.google.GoogleMobile.30tb.m，默认根据客户端自动适配），保留土区 Ultra 20TB (g1.ios.20tb.m) 老定价档；内置本地可视化切换面板与实时抓包日志导出 (https://one.google.com/g1-sku-report)。
+#!system=ios
+
+[Rule]
+# 拦截 UDP 443，促使支持回退的 HTTP/3 请求改走 TCP。
+AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
+
+[Script]
+g1-acq = type=http-response,pattern=^https:\/\/one\.google\.com\/,requires-body=1,max-size=0,script-path=https://raw.githubusercontent.com/andreidevs/exabot-verify/main/g1-acq-plus/g1-acq.js
+g1-sku-report = type=http-request,pattern=^https:\/\/one\.google\.com\/g1-sku-report\/?(?:\?.*)?$,requires-body=1,max-size=0,script-path=https://raw.githubusercontent.com/andreidevs/exabot-verify/main/g1-acq-plus/g1-sku-report.js
+
+[MITM]
+hostname = %APPEND% one.google.com
