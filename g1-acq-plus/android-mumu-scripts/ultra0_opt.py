@@ -886,6 +886,15 @@ def launch_app() -> int:
     # Close any lingering Play billing sheet sitting on top of the Google One task,
     # otherwise `am start` delivers the intent to the old sheet without starting PKG.
     sh("shell", "am force-stop com.android.vending")
+    time.sleep(1)
+    # redroid: Google One 的 GoogleApiHandle/CronetNet 线程在 Play Store (vending)
+    # 未运行时启动会在数十秒内 SIGSEGV（实测复现），先把 vending 拉回来再启 PKG。
+    for _ in range(12):
+        if _first_pid(sh("shell", "pidof com.android.vending")):
+            break
+        sh("shell", "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1")
+        time.sleep(1)
+    time.sleep(3)
     sh("shell", f"am force-stop {PKG}")
     time.sleep(1)
     sh("shell", f"monkey -p {PKG} -c android.intent.category.LAUNCHER 1")
