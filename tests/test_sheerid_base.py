@@ -775,5 +775,51 @@ class BrowserLifecycleAndPreflightTests(unittest.TestCase):
             proxy_session.clear_session(9002)
 
 
+class TerminalDecisionBurnTests(unittest.TestCase):
+    """Terminal intake codes burn the verificationId; no retry credit spend."""
+
+    def _verifier_with_response(self, data, status=400):
+        verifier = BaseSheerIDVerifier(verification_id="vid-burn-test")
+        self.addCleanup(verifier.close)
+        verifier._send_request = lambda method, url, body=None, timeout=None: (data, status)
+        return verifier
+
+    def test_each_terminal_code_burns(self):
+        for code in (
+            "fraudRulesReject",
+            "verificationLimitExceeded",
+            "docReviewLimitExceeded",
+        ):
+            verifier = self._verifier_with_response(
+                {"currentStep": "error", "errorIds": [code]}
+            )
+            verifier._request(
+                "POST",
+                "https://services.sheerid.com/rest/v2/verification/"
+                "vid-burn-test/step/collectStudentPersonalInfo",
+                {},
+            )
+            self.assertTrue(verifier.burned, code)
+            self.assertIn("vid-burn-test", verifier._burned_ids)
+
+    def test_terminal_code_in_body_text_burns(self):
+        verifier = self._verifier_with_response(
+            {"currentStep": "error", "message": "hit verificationLimitExceeded"}
+        )
+        verifier._request("POST", "https://x/step/docUpload", {})
+        self.assertTrue(verifier.burned)
+
+    def test_non_terminal_code_does_not_burn(self):
+        verifier = self._verifier_with_response(
+            {"currentStep": "error", "errorIds": ["invalidCaptchaToken"]}
+        )
+        verifier._request(
+            "POST",
+            "https://x/step/collectStudentPersonalInfo",
+            {},
+        )
+        self.assertFalse(verifier.burned)
+
+
 if __name__ == "__main__":
     unittest.main()

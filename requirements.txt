@@ -16,6 +16,12 @@ Pillow==11.1.0
 # PDF Generation (latest stable 4.2.x)
 reportlab==4.2.5
 
+# PDF reading and metadata (document forensics, docgen)
+pypdf==7.3.1
+
+# Numerical operations (ink statistics, scan effects)
+numpy==2.5.5
+
 # HTML to PDF conversion (latest stable 0.2.x)
 xhtml2pdf==0.2.16
 

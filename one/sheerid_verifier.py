@@ -6,7 +6,9 @@ from typing import Dict, Optional
 from utils.captcha_solver import CaptchaSolver, get_solver
 from utils.platforms import get_program_id
 from utils.sheerid_base import BaseSheerIDVerifier
+from utils import doc_forensics
 from utils import temp_email
+from utils.docgen import package as doc_package
 
 from . import config
 from .name_generator import NameGenerator, generate_birth_date
@@ -110,6 +112,7 @@ class SheerIDVerifier(BaseSheerIDVerifier):
                 self.set_target_state(state)
                 logger.info("Proxy geo target set to school state: %s", state.upper())
 
+            email_from_inbox = False
             if not email:
                 # Default is a temporary inbox the bot can read. A school-domain
                 # address has no mailbox, and these programs refuse both the
@@ -119,6 +122,7 @@ class SheerIDVerifier(BaseSheerIDVerifier):
                 mode = (os.getenv("SHEERID_EMAIL_MODE") or "inbox").strip().lower()
                 if mode != "school" and temp_email.is_enabled():
                     email = self.prepare_email_inbox(first_name, last_name)
+                    email_from_inbox = bool(email)
                 if not email:
                     domain = school.get("domain") or "illinois.edu"
                     email = generate_school_email(first_name, last_name, domain)
@@ -132,11 +136,46 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             logger.info("Birth date: %s", birth_date)
             logger.info("Verification ID: %s", self.verification_id)
 
-            # Step 1: Generate student ID PNG
-            logger.info("Step 1/4: Generating student ID PNG...")
-            img_data = generate_image(first_name, last_name, school_id)
-            file_size = len(img_data)
-            logger.info("PNG size: %.2f KB", file_size / 1024)
+            # Step 1: Generate the locale-aware document package. Falls back
+            # to a single ID card when the package build fails.
+            logger.info("Step 1/4: Generating document package...")
+            try:
+                documents, student_info = doc_package.build_package(
+                    first_name,
+                    last_name,
+                    birth_date,
+                    school_id=school_id,
+                    school_name=school.get("name"),
+                    email=email,
+                )
+                logger.info(
+                    "Package: %d document(s), student ID %s",
+                    len(documents), student_info.student_id,
+                )
+            except Exception as package_error:  # noqa: BLE001
+                logger.warning(
+                    "Document package failed (%s); falling back to a single ID card",
+                    package_error,
+                )
+                documents = [
+                    (generate_image(first_name, last_name, school_id),
+                     "student_card.png", "image/png")
+                ]
+                student_info = None
+
+            # Pre-upload forensics (advisory): container, ink and identity
+            # checks mirroring SheerID's intake rules. Never blocks a submit.
+            doc_report = doc_forensics.inspect_package(
+                documents,
+                identity={
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "email": email,
+                    "birth_date": birth_date,
+                    "school_domain": None if email_from_inbox else school.get("domain"),
+                },
+            )
+            doc_forensics.log_report(doc_report)
 
             # Step 2: Submit student personal info
             logger.info("Step 2/4: Submitting student information...")
@@ -205,24 +244,27 @@ class SheerIDVerifier(BaseSheerIDVerifier):
             logger.info("Step 4/4: Requesting upload URL and submitting document...")
             current_step = self._advance_to_document_upload(current_step)
             if current_step in ("pending", "success"):
-                return self._submission_result({"currentStep": current_step})
+                result = self._submission_result({"currentStep": current_step})
+                result["doc_forensics"] = doc_report
+                return result
 
-            documents, submission_url = self._initiate_document_upload(
+            upload_slots, submission_url = self._initiate_document_upload(
                 [
-                    self._document_descriptor(
-                        "student_card.png", "image/png", img_data
-                    )
+                    self._document_descriptor(file_name, mime_type, content)
+                    for content, file_name, mime_type in documents
                 ]
             )
-            logger.info("Upload URL obtained successfully")
-            self._upload_documents(documents, [img_data])
-            logger.info("Student ID uploaded successfully")
+            logger.info("Upload URLs obtained successfully")
+            self._upload_documents(upload_slots, [content for content, _, _ in documents])
+            logger.info("%d document(s) uploaded successfully", len(documents))
 
             step6_data = self._complete_document_upload(submission_url)
             logger.info(
                 "Document submission completed: %s", step6_data.get("currentStep")
             )
-            return self._submission_result(step6_data)
+            result = self._submission_result(step6_data)
+            result["doc_forensics"] = doc_report
+            return result
 
         except Exception as e:
             logger.error("Verification failed: %s", e)

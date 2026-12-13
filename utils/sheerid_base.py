@@ -2402,14 +2402,30 @@ class BaseSheerIDVerifier:
             data, status = self._send_request(method, url, body, timeout)
         except httpx.RequestError as exc:
             raise RuntimeError(f"{stage}: no confirmed response ({type(exc).__name__})") from exc
-        # Retry hygiene: mark burned identity on fraudRulesReject.
+        # Retry hygiene: terminal intake decisions end this verification.
+        # fraudRulesReject scores identity+IP+fingerprint when the personal
+        # info is persisted — before any document is read;
+        # verificationLimitExceeded is a per-user program cap;
+        # docReviewLimitExceeded follows two DOCUMENT_LIKELY_FRAUD rejections.
+        # Retrying any of them on the same verificationId only burns credit.
         try:
-            ids = self._error_ids(data) if isinstance(data, dict) else []
-            if "fraudRulesReject" in ids or "fraudRulesReject" in str(data):
+            ids = set(self._error_ids(data)) if isinstance(data, dict) else set()
+            blob = str(data)
+            terminal = {
+                "fraudRulesReject",
+                "verificationLimitExceeded",
+                "docReviewLimitExceeded",
+            }
+            hit = ids & terminal or {code for code in terminal if code in blob}
+            if hit:
                 self.burned = True
                 if getattr(self, "verification_id", None):
                     self._burned_ids.add(self.verification_id)
-                logger.warning("verificationId %s marked as burned", self.verification_id)
+                logger.warning(
+                    "verificationId %s marked as burned (%s)",
+                    self.verification_id,
+                    ",".join(sorted(hit)),
+                )
         except Exception:
             pass
         self._captcha_rejected = self._is_captcha_error(data)
