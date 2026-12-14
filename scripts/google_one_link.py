@@ -28,6 +28,7 @@ import config  # noqa: E402  loads .env into os.environ
 from one.sheerid_verifier import SheerIDVerifier  # noqa: E402
 from utils.account_line import parse_account_line  # noqa: E402
 from utils.captcha_solver import CaptchaSolver  # noqa: E402
+from utils.gmail_inbox import configure_gmail_inbox  # noqa: E402
 from utils.google_login import (  # noqa: E402
     OfferNotAvailableError,
     capture_offer_url,
@@ -121,6 +122,8 @@ def main() -> int:
     )
 
     account = _resolve_account(args)
+    if configure_gmail_inbox(account):
+        print(f"SheerID email: {account['email']} via the Gmail inbox (IMAP)")
     profile_dir = profile_dir_for(account.get("email", ""))
     proxy = _sticky_proxy((args.proxy or os.getenv("SHEERID_PROXY") or "").strip())
     if proxy:
