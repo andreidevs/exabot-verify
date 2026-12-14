@@ -177,7 +177,9 @@ def main() -> int:
             if not args.run:
                 return 0
             with SheerIDVerifier(verification_id) as verifier:
+                verifier.attach_browser(browser)
                 result = verifier.verify()
+                verifier.detach_browser()
             print()
             print("=" * 60)
             print(f"Verification Result (attempt {attempt}/{MAX_ATTEMPTS}):")

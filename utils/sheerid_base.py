@@ -45,6 +45,18 @@ def _api_client_hints(user_agent: str) -> str:
     return f'"Not.A/Brand";v="99", "Chromium";v="{major}", "Google Chrome";v="{major}"'
 
 
+def _platform_from_ua(user_agent: str) -> str:
+    """Map a User-Agent string to its sec-ch-ua-platform value."""
+    ua = user_agent or ""
+    if "Android" in ua:
+        return "Android"
+    if "Mac" in ua:
+        return "macOS"
+    if "Linux" in ua or "X11" in ua:
+        return "Linux"
+    return "Windows"
+
+
 class _PrivacyFilter(logging.Filter):
     """Redact sensitive identifiers in log output unless LOG_SENSITIVE_DATA."""
 
@@ -262,6 +274,59 @@ class BaseSheerIDVerifier:
         # Start the first attempt automatically so _send_request never raises
         # "No open attempt" when a caller forgets to call _new_attempt.
         self._new_attempt()
+
+    def attach_browser(self, browser) -> None:
+        """Adopt an already-open browser so step POSTs run from its page.
+
+        Identity, proxy and HTTP client are aligned with the browser, so every
+        request leaves from the same User-Agent, cookies and exit IP. The
+        caller keeps ownership of the browser: call detach_browser() before
+        the verifier's close() when the browser outlives this attempt.
+        """
+        import hashlib
+        import re
+        import secrets
+
+        self._browser = browser
+        identity = browser.read_identity()
+        nonce = secrets.token_hex(16)
+        trace_id = hashlib.sha256(nonce.encode() + b"trace").hexdigest()[:32]
+        self.profile = BrowserProfile(
+            user_agent=identity["user_agent"],
+            accept_language=identity["accept_language"],
+            sec_ch_ua=identity["sec_ch_ua"],
+            sec_ch_ua_platform=identity["sec_ch_ua_platform"],
+            nonce=nonce,
+            trace_id=trace_id,
+        )
+        self._browser_ua = identity["user_agent"]
+        self._attempt_start_ua = identity["user_agent"]
+
+        browser_proxy = str(getattr(browser, "proxy", "") or "")
+        if browser_proxy and browser_proxy != self.proxy:
+            self.proxy = browser_proxy
+            self._proxy_base = browser_proxy
+            match = re.search(r"-session-([A-Za-z0-9_]+)", browser_proxy)
+            if match:
+                self.session_id = match.group(1)
+            if getattr(self, "_http_client", None) is not None:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            client_kwargs = {"timeout": self._client_timeout}
+            if self.proxy:
+                client_kwargs["proxy"] = self.proxy
+            self._http_client = httpx.Client(**client_kwargs)
+            self._http_client_proxy = self.proxy
+            logger.info(
+                "Verifier adopted browser proxy (%s)",
+                self._mask_proxy(self.proxy),
+            )
+
+    def detach_browser(self) -> None:
+        """Release the adopted browser without closing it."""
+        self._browser = None
 
     def open_browser(self, headless: bool = False) -> bool:
         """Open the real Chromium context for this verificationId, once.
@@ -959,7 +1024,7 @@ class BaseSheerIDVerifier:
         # next to a filled sec-ch-ua-platform.
         browser_ua = self._browser_ua or ""
         user_agent = browser_ua or _api_attempt_user_agent()
-        platform = "Windows"
+        platform = _platform_from_ua(user_agent)
         prior_hints = getattr(getattr(self, "profile", None), "sec_ch_ua", "")
         sec_ch_ua = (prior_hints if browser_ua else "") or _api_client_hints(user_agent)
         accept_language = "en-US,en;q=0.9"
