@@ -608,6 +608,25 @@ class SheerIDBrowser:
                 )
             except Exception as exc:
                 logger.warning("flowName rewrite route skipped: %s", exc)
+            # Прокси тарифицируется по трафику: картинки, видео и шрифты не
+            # качаем. Регистрируется после google-route (выполняется первым);
+            # остальное передаём fallback-ом в rewrite-обработчик.
+            def _block_heavy(route) -> None:
+                if route.request.resource_type in ("image", "media", "font"):
+                    route.abort()
+                    return
+                try:
+                    route.fallback()
+                except Exception:
+                    try:
+                        route.continue_()
+                    except Exception:
+                        pass
+
+            try:
+                self._context.route("**/*", _block_heavy)
+            except Exception as exc:
+                logger.warning("resource-block route skipped: %s", exc)
             import json as _json
             profile_js = "window.__deviceProfile = " + _json.dumps(self.device_profile) + ";"
             self._context.add_init_script(profile_js)
