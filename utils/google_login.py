@@ -391,7 +391,16 @@ def capture_offer_url(page) -> str:
             timeout=25000,
         )
     except Exception:
-        pass
+        # No offer button appeared: a stale page can render only a "Refresh"
+        # button. Refresh once so the real state (closed text or action
+        # buttons) is what the checks below act on.
+        try:
+            refresh = page.locator('button:has-text("Refresh")').first
+            if refresh.is_visible(timeout=2000):
+                refresh.click()
+                page.wait_for_timeout(6000)
+        except Exception:
+            pass
     if _offer_unavailable(page):
         raise OfferNotAvailableError(
             "The Google student offer is not available for this account "
