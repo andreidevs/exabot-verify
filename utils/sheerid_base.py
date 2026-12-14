@@ -15,6 +15,35 @@ from utils.verification_progress import report
 
 logger = logging.getLogger(__name__)
 
+_API_FALLBACK_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+
+def _api_attempt_user_agent() -> str:
+    """Windows Chrome UA for API-only attempts with no open browser.
+
+    An empty ``user-agent`` next to a filled ``sec-ch-ua-platform`` is itself
+    a fraud signal; the fallback keeps the wire identity coherent until a real
+    browser supplies its own UA.
+    """
+    try:
+        from . import sheerid_browser
+
+        return sheerid_browser._windows_ua(sheerid_browser.CHROME_FALLBACK_VERSION)
+    except Exception:
+        return _API_FALLBACK_USER_AGENT
+
+
+def _api_client_hints(user_agent: str) -> str:
+    """Build a ``sec-ch-ua`` value matching the Chrome major version in *user_agent*."""
+    import re
+
+    match = re.search(r"Chrome/(\d+)", user_agent or "")
+    major = match.group(1) if match else "136"
+    return f'"Not.A/Brand";v="99", "Chromium";v="{major}", "Google Chrome";v="{major}"'
+
 
 class _PrivacyFilter(logging.Filter):
     """Redact sensitive identifiers in log output unless LOG_SENSITIVE_DATA."""
@@ -925,9 +954,14 @@ class BaseSheerIDVerifier:
 
         # Build the rest of the identity. The User-Agent comes from the real
         # browser when one is open; the browser also supplies its cookies.
-        user_agent = self._browser_ua or ""
+        # API-only attempts (no open browser) fall back to a coherent Windows
+        # Chrome UA so the wire identity never sends an empty user-agent
+        # next to a filled sec-ch-ua-platform.
+        browser_ua = self._browser_ua or ""
+        user_agent = browser_ua or _api_attempt_user_agent()
         platform = "Windows"
-        sec_ch_ua = ""
+        prior_hints = getattr(getattr(self, "profile", None), "sec_ch_ua", "")
+        sec_ch_ua = (prior_hints if browser_ua else "") or _api_client_hints(user_agent)
         accept_language = "en-US,en;q=0.9"
         nonce = secrets.token_hex(16)
         trace_id = hashlib.sha256(nonce.encode() + b"trace").hexdigest()[:32]

@@ -304,22 +304,35 @@ class FakeSolverHTTP:
         pass
 
 
+_CAPTCHA_ENV_NAMES = (
+    "CAPTCHA_SERVICE",
+    "CAPTCHA_API_KEY",
+    "CAPSOLVER_API_KEY",
+    "SHEERID_CAPTCHA_SITEKEY",
+    "CAPTCHA_TASK_TYPE",
+    "CAPTCHA_PAGE_ACTION",
+    "CAPTCHA_API_KEY_CAPSOLVER",
+    "ANTICAPTCHA_API_KEY",
+    "CAPMONSTER_API_KEY",
+    "TWOCAPTCHA_API_KEY",
+) + tuple(
+    f"{prefix}_{suffix}"
+    for suffix in ("ONE", "K12", "SPOTIFY", "BOLT", "YOUTUBE", "MILITARY")
+    for prefix in (
+        "CAPTCHA_SERVICE",
+        "CAPTCHA_API_KEY",
+        "SHEERID_CAPTCHA_SITEKEY",
+        "CAPTCHA_TASK_TYPE",
+        "CAPTCHA_PAGE_ACTION",
+    )
+)
+
+
 class PlatformCaptchaConfigTests(unittest.TestCase):
     def setUp(self):
         self._saved = {
             name: __import__("os").environ.get(name)
-            for name in (
-                "CAPTCHA_SERVICE",
-                "CAPTCHA_SERVICE_SPOTIFY",
-                "CAPTCHA_API_KEY",
-                "CAPSOLVER_API_KEY",
-                "CAPTCHA_API_KEY_SPOTIFY",
-                "SHEERID_CAPTCHA_SITEKEY",
-                "CAPTCHA_TASK_TYPE",
-                "CAPTCHA_TASK_TYPE_SPOTIFY",
-                "CAPTCHA_PAGE_ACTION",
-                "CAPTCHA_PAGE_ACTION_SPOTIFY",
-            )
+            for name in _CAPTCHA_ENV_NAMES
         }
         for name in self._saved:
             __import__("os").environ.pop(name, None)

@@ -112,24 +112,35 @@ class ProgramIdTests(unittest.TestCase):
         self.assertEqual(platforms.resolve_program_id("k12")[1], "default")
 
 
+_CAPTCHA_ENV_NAMES = (
+    "CAPTCHA_SERVICE",
+    "CAPTCHA_API_KEY",
+    "CAPSOLVER_API_KEY",
+    "SHEERID_CAPTCHA_SITEKEY",
+    "CAPTCHA_TASK_TYPE",
+    "CAPTCHA_PAGE_ACTION",
+    "CAPTCHA_API_KEY_CAPSOLVER",
+    "ANTICAPTCHA_API_KEY",
+    "CAPMONSTER_API_KEY",
+    "TWOCAPTCHA_API_KEY",
+) + tuple(
+    f"{prefix}_{suffix}"
+    for suffix in ("ONE", "K12", "SPOTIFY", "BOLT", "YOUTUBE", "MILITARY")
+    for prefix in (
+        "CAPTCHA_SERVICE",
+        "CAPTCHA_API_KEY",
+        "SHEERID_CAPTCHA_SITEKEY",
+        "CAPTCHA_TASK_TYPE",
+        "CAPTCHA_PAGE_ACTION",
+    )
+)
+
+
 class CaptchaSettingsTests(unittest.TestCase):
     def setUp(self):
-        self._saved = {
-            name: os.environ.get(name)
-            for name in (
-                "CAPTCHA_SERVICE",
-                "CAPTCHA_API_KEY",
-                "CAPSOLVER_API_KEY",
-                "SHEERID_CAPTCHA_SITEKEY",
-                "CAPTCHA_SERVICE_SPOTIFY",
-                "SHEERID_CAPTCHA_SITEKEY_SPOTIFY",
-                "CAPTCHA_API_KEY_SPOTIFY",
-                "CAPTCHA_API_KEY_CAPSOLVER",
-                "ANTICAPTCHA_API_KEY",
-                "CAPMONSTER_API_KEY",
-                "TWOCAPTCHA_API_KEY",
-            )
-        }
+        self._saved = {name: os.environ.get(name) for name in _CAPTCHA_ENV_NAMES}
+        for name in _CAPTCHA_ENV_NAMES:
+            os.environ.pop(name, None)
 
     def tearDown(self):
         for name, value in self._saved.items():

@@ -1846,7 +1846,12 @@ async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: D
     raw = " ".join(context.args or []).strip()
     from utils.account_line import parse_account_line
     from utils import proxy_session
-    from utils.google_login import login_google, capture_offer_url
+    from utils.google_login import (
+        OfferNotAvailableError,
+        capture_offer_url,
+        ensure_google_login,
+        profile_dir_for,
+    )
     from utils.sheerid_browser import SheerIDBrowser
     from utils.captcha_solver import CaptchaSolver
 
@@ -1865,18 +1870,21 @@ async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: D
     status = await update.message.reply_text("Logging in and opening the student offer...")
 
     def _grab():
+        profile_dir = profile_dir_for(account.get("email", ""))
+        os.makedirs(profile_dir, exist_ok=True)
         browser = SheerIDBrowser(
             verification_id="",
             url="https://accounts.google.com/",
             headless=False,
             proxy=sticky.get("proxy") or "",
+            profile_dir=profile_dir,
         )
         browser.open()
         try:
             solver = CaptchaSolver()
         except Exception:
             solver = None
-        login_google(
+        ensure_google_login(
             browser.page,
             account["email"],
             account["password"],
@@ -1887,6 +1895,14 @@ async def full_command(update: Update, context: ContextTypes.DEFAULT_TYPE, db: D
 
     try:
         offer = await asyncio.to_thread(_grab)
+    except OfferNotAvailableError as exc:
+        await status.edit_text(
+            "Student offer is not available right now.\n"
+            f"{exc}\n\n"
+            "A retry is scheduled and will run automatically; you can also "
+            "send /full again later."
+        )
+        return
     except Exception as exc:
         await status.edit_text("Full path failed: " + str(exc))
         return

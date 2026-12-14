@@ -208,6 +208,45 @@ def playwright_proxy(proxy: str) -> Optional[Dict[str, str]]:
     return config
 
 
+# Fallback Chrome version for the Windows UA override; the real binary version
+# is probed at runtime via CDP Browser.getVersion (see open()).
+CHROME_FALLBACK_VERSION = "159.0.8154.58"
+
+# Mise-browser (Oct 2026 update): the rrk=46 fix that actually worked was the
+# NATIVE Chrome User-Agent on accounts.google.com — a synthetic/standardized
+# desktop UA routes Google into the full Botguard platform check. Native mode
+# keeps wire headers and the JS fingerprint identical (Linux Chrome here);
+# set SHEERID_NATIVE_UA=0 to restore the Windows override.
+NATIVE_UA = os.getenv("SHEERID_NATIVE_UA", "1").strip().lower() not in ("0", "false", "off")
+
+
+def _windows_ua(full_version: str) -> str:
+    major = (full_version or CHROME_FALLBACK_VERSION).split(".")[0]
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36" % major
+    )
+
+
+def _rewrite_flow_route(route) -> None:
+    """Rewrite GlifWebSignIn -> WebLiteSignIn so Google serves the lightweight
+    sign-in flow without the full Botguard platform check (the rrk=46 trap)."""
+    try:
+        url = route.request.url or ""
+        if "GlifWebSignIn" in url:
+            new_url = url.replace("GlifWebSignIn", "WebLiteSignIn")
+            logger.info("flowName rewrite applied: %s", new_url)
+            route.continue_(url=new_url)
+            return
+        logger.debug("flowName route passthrough: %s", url)
+    except Exception:
+        pass
+    try:
+        route.continue_()
+    except Exception:
+        pass
+
+
 # A generic init script: no hardcoded version numbers. The version is read
 # from the browser's own user agent at runtime.
 IDENTITY_SCRIPT = r"""
@@ -215,7 +254,7 @@ IDENTITY_SCRIPT = r"""
   try {
     const ua = navigator.userAgent || '';
     const m = ua.match(/Chrome\/(\d+)/);
-    const version = m ? m[1] : '136';
+    const version = m ? m[1] : '159';
     const isMac = /Mac/i.test(ua);
     const isLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
     const platformName = isMac ? 'macOS' : (isLinux ? 'Linux' : 'Windows');
@@ -227,9 +266,9 @@ IDENTITY_SCRIPT = r"""
         ? nativeUaData.brands.map((b) => ({ brand: b.brand, version: String(b.version) }))
         : null;
     const brands = nativeBrands || [
-      { brand: 'Not.A/Brand', version: '99' },
-      { brand: 'Chromium', version: version },
-      { brand: 'Google Chrome', version: version }
+      { brand: 'Google Chrome', version: version },
+      { brand: 'Not/A)Brand', version: '8' },
+      { brand: 'Chromium', version: version }
     ];
     const uaData = {
       brands: brands,
@@ -289,6 +328,18 @@ IDENTITY_SCRIPT = r"""
       Object.defineProperty(screen, 'availHeight', { get: () => h - 40 });
       Object.defineProperty(screen, 'colorDepth', { get: () => 24 });
       Object.defineProperty(screen, 'pixelDepth', { get: () => 24 });
+    } catch (e) {}
+    // window outer dimensions must agree with the viewport; a maximized
+    // window over a small viewport is a classic automation tell
+    try {
+      Object.defineProperty(window, 'outerWidth', {
+        get: () => window.innerWidth || 1920,
+        configurable: true
+      });
+      Object.defineProperty(window, 'outerHeight', {
+        get: () => (window.innerHeight || 1080) + 89,
+        configurable: true
+      });
     } catch (e) {}
     // notifications permission looks like a fresh profile
     try {
@@ -353,6 +404,7 @@ def open_ctx(
     proxy: str = "",
     viewport: Optional[Dict[str, int]] = None,
     timezone_id: Optional[str] = None,
+    profile_dir: Optional[str] = None,
 ):
     """Open one independent Chromium context for one verificationId.
 
@@ -374,6 +426,7 @@ def open_ctx(
         proxy=proxy,
         viewport=viewport,
         timezone_id=timezone_id,
+        profile_dir=profile_dir,
     )
 
 
@@ -392,11 +445,14 @@ class SheerIDBrowser:
         proxy: str = "",
         viewport: Optional[Dict[str, int]] = None,
         timezone_id: Optional[str] = None,
+        profile_dir: Optional[str] = None,
     ):
         self.verification_id = verification_id
         self.url = url
         self.headless = headless
         self.proxy = proxy
+        self.profile_dir = (profile_dir or "").strip()
+        self._persistent = False
         self.device_profile = pick_device_profile()
         self.viewport = viewport or {
             "width": self.device_profile["w"],
@@ -433,7 +489,18 @@ class SheerIDBrowser:
         except Exception:
             pass
         try:
-            from playwright.sync_api import sync_playwright
+            # patchright is a drop-in Playwright fork that hides CDP runtime
+            # artifacts (the Runtime.enable leak). omaweb#711/#766 and the
+            # greekr4 playwright-bot-bypass matrix both point at runtime/CDP
+            # tells for the Google rrk=46 rejection.
+            try:
+                from patchright.sync_api import sync_playwright
+
+                pw_backend = "patchright"
+            except ImportError:
+                from playwright.sync_api import sync_playwright
+
+                pw_backend = "playwright"
         except Exception as exc:
             raise BrowserUnavailable(
                 "Playwright is not installed; run pip install playwright and "
@@ -441,6 +508,7 @@ class SheerIDBrowser:
             ) from exc
         try:
             self._pw = sync_playwright().start()
+            logger.info("Playwright backend: %s", pw_backend)
             launch_kwargs = {
                 "headless": self.headless,
                 # Playwright adds --enable-automation by default. That flag is
@@ -461,39 +529,105 @@ class SheerIDBrowser:
             if proxy_config:
                 launch_kwargs["proxy"] = proxy_config
                 logger.info("Browser proxy enabled: server=%s", proxy_config["server"])
-            # Сначала пробуем настоящий Chrome (меньше срабатываний антибота Google),
-            # при его отсутствии откатываемся на встроенный Chromium.
-            try:
-                self._browser = self._pw.chromium.launch(channel="chrome", **launch_kwargs)
-            except Exception as chrome_exc:
-                logger.warning(
-                    "Не удалось запустить Chrome (откат на Chromium): %s",
-                    chrome_exc,
-                )
-                self._browser = self._pw.chromium.launch(**launch_kwargs)
             # Prefer a Windows Chrome UA. Linux UAs are uncommon for student
-            # verifications and are an extra fraud signal.
+            # verifications and are an extra fraud signal. The major version is
+            # aligned with the real Chrome binary (probed via CDP below) so
+            # User-Agent, sec-ch-ua and client-hint metadata never disagree —
+            # a mismatch is what routes Google to the full Botguard check
+            # (flowName=GlifWebSignIn) and yields the rrk=46 rejection.
             context_kwargs = {
                 "viewport": self.viewport,
                 "locale": LOCALE,
                 "timezone_id": self.timezone_id,
             }
             import platform as _platform
-            win_ua = (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/136.0.0.0 Safari/537.36"
+            win_ua = _windows_ua(CHROME_FALLBACK_VERSION)
+            use_windows_override = (
+                _platform.system() == "Linux" and not NATIVE_UA
             )
-            use_windows_override = _platform.system() == "Linux"
             if use_windows_override:
                 context_kwargs["user_agent"] = win_ua
-            self._context = self._browser.new_context(**context_kwargs)
+            logger.info(
+                "User-Agent mode: %s",
+                "windows override (%s)" % win_ua
+                if use_windows_override
+                else "native browser UA (no override)",
+            )
+            # A persistent profile makes Google recognise the device on the
+            # next run; returning devices get fewer challenges (pydoll /
+            # hexium practice). Any failure falls back to a fresh context.
+            if self.profile_dir:
+                try:
+                    persistent_kwargs = dict(launch_kwargs)
+                    persistent_kwargs.update(context_kwargs)
+                    self._context = self._pw.chromium.launch_persistent_context(
+                        self.profile_dir, channel="chrome", **persistent_kwargs
+                    )
+                    self._persistent = True
+                    self._browser = self._context.browser
+                    logger.info("Persistent profile in use: %s", self.profile_dir)
+                except Exception as exc:
+                    logger.warning(
+                        "Persistent profile failed (%s); falling back to a fresh context",
+                        exc,
+                    )
+                    self._context = None
+            if self._context is None:
+                # Сначала пробуем настоящий Chrome (меньше срабатываний антибота Google),
+                # при его отсутствии откатываемся на встроенный Chromium.
+                try:
+                    self._browser = self._pw.chromium.launch(channel="chrome", **launch_kwargs)
+                except Exception as chrome_exc:
+                    logger.warning(
+                        "Не удалось запустить Chrome (откат на Chromium): %s",
+                        chrome_exc,
+                    )
+                    self._browser = self._pw.chromium.launch(**launch_kwargs)
+                self._context = self._browser.new_context(**context_kwargs)
+            # Google poisons its auth cookies (__Host-GAPS / OTZ) after the
+            # first rrk=46 rejection; every later login short-circuits to the
+            # rejection page until the cookies are purged. With a persistent
+            # profile the saved Google session must survive between runs, so
+            # only the poison-prone cookies are dropped; the full purge stays
+            # for fresh contexts.
+            if self._persistent:
+                try:
+                    for name in ("__Host-GAPS", "OTZ"):
+                        self._context.clear_cookies({"name": name})
+                    logger.info("Poison-prone cookies purged on open; session kept")
+                except Exception as exc:
+                    logger.warning("Cookie purge failed: %s", exc)
+            else:
+                try:
+                    self._context.clear_cookies()
+                    logger.info("Cookie store purged on open")
+                except Exception as exc:
+                    logger.warning("Cookie purge failed: %s", exc)
+            # Force the lightweight sign-in flow on every google.com auth
+            # request, including server-driven redirects back to GlifWebSignIn.
+            # Regex instead of a glob: the glob missed the redirected first
+            # navigation (prod4 log still showed GlifWebSignIn on initial goto).
+            try:
+                self._context.route(
+                    re.compile(r"^https?://[^/]*google\.com/"),
+                    _rewrite_flow_route,
+                )
+            except Exception as exc:
+                logger.warning("flowName rewrite route skipped: %s", exc)
             import json as _json
             profile_js = "window.__deviceProfile = " + _json.dumps(self.device_profile) + ";"
             self._context.add_init_script(profile_js)
             # Must run on the context before new_page(), so every page starts
             # with the same UA-Data, platform and language.
-            self._context.add_init_script(IDENTITY_SCRIPT)
+            if NATIVE_UA:
+                # omaweb#711: Google rrk=46's even when a replaced getter
+                # returns the real value — replacing the navigator getters is
+                # itself the tell. Native Chrome is already self-consistent,
+                # so skip the fake patches entirely (greekr4 insight: remove
+                # fakes instead of adding them).
+                logger.info("IDENTITY_SCRIPT skipped: native UA mode")
+            else:
+                self._context.add_init_script(IDENTITY_SCRIPT)
             logger.info(
                 "Device profile: viewport=%sx%s cores=%s memory=%s gpu=%s",
                 self.viewport["width"],
@@ -502,32 +636,45 @@ class SheerIDBrowser:
                 self.device_profile["memory"],
                 self.device_profile["gpu"],
             )
-            self.page = self._context.new_page()
+            existing_pages = list(getattr(self._context, "pages", []) or [])
+            self.page = existing_pages[0] if existing_pages else self._context.new_page()
             # Синхронизируем HTTP-заголовки sec-ch-ua-platform с Windows UA через CDP,
             # чтобы на проводе не уходила пара Windows UA + sec-ch-ua-platform="Linux".
+            # Major-версия берётся из реального бинарника (Browser.getVersion), чтобы
+            # User-Agent, sec-ch-ua и metadata никогда не расходились — рассинхрон
+            # версий отправляет Google на полный Botguard-чек и даёт rrk=46.
             if use_windows_override:
                 try:
                     cdp = self._context.new_cdp_session(self.page)
+                    product = ""
+                    try:
+                        product = (cdp.send("Browser.getVersion") or {}).get("product") or ""
+                    except Exception:
+                        product = ""
+                    if not product.startswith("Chrome/"):
+                        product = "Chrome/" + CHROME_FALLBACK_VERSION
+                    full_version = product[len("Chrome/"):] or CHROME_FALLBACK_VERSION
+                    major = full_version.split(".")[0] or "159"
                     cdp.send(
                         "Emulation.setUserAgentOverride",
                         {
-                            "userAgent": win_ua,
+                            "userAgent": _windows_ua(full_version),
                             "acceptLanguage": "en-US,en;q=0.9",
                             "platform": "Win32",
                             "userAgentMetadata": {
                                 "brands": [
-                                    {"brand": "Not.A/Brand", "version": "99"},
-                                    {"brand": "Chromium", "version": "136"},
-                                    {"brand": "Google Chrome", "version": "136"},
+                                    {"brand": "Google Chrome", "version": major},
+                                    {"brand": "Not/A)Brand", "version": "8"},
+                                    {"brand": "Chromium", "version": major},
                                 ],
                                 "fullVersionList": [
-                                    {"brand": "Not.A/Brand", "version": "99.0.0.0"},
-                                    {"brand": "Chromium", "version": "136.0.0.0"},
-                                    {"brand": "Google Chrome", "version": "136.0.0.0"},
+                                    {"brand": "Google Chrome", "version": full_version},
+                                    {"brand": "Not/A)Brand", "version": "8.0.0.0"},
+                                    {"brand": "Chromium", "version": full_version},
                                 ],
-                                "fullVersion": "136.0.0.0",
+                                "fullVersion": full_version,
                                 "platform": "Windows",
-                                "platformVersion": "10.0.0",
+                                "platformVersion": "10.0",
                                 "architecture": "x86",
                                 "model": "",
                                 "mobile": False,

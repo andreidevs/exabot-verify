@@ -42,15 +42,19 @@ class EnvHelperTests(unittest.TestCase):
     def test_module_importable_without_bot_token(self):
         """Importing config must not raise even when BOT_TOKEN is empty."""
         old = os.environ.pop("BOT_TOKEN", None)
+        # An existing (empty) env var wins over .env because load_dotenv
+        # does not override, so the assertion holds even when .env exists.
+        os.environ["BOT_TOKEN"] = ""
         try:
             import importlib
 
             importlib.reload(config)
             self.assertEqual(config.BOT_TOKEN, "")
         finally:
+            os.environ.pop("BOT_TOKEN", None)
             if old is not None:
                 os.environ["BOT_TOKEN"] = old
-                importlib.reload(config)
+            importlib.reload(config)
 
 
 if __name__ == "__main__":
