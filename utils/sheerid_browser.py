@@ -586,18 +586,12 @@ class SheerIDBrowser:
                 self._context = self._browser.new_context(**context_kwargs)
             # Google poisons its auth cookies (__Host-GAPS / OTZ) after the
             # first rrk=46 rejection; every later login short-circuits to the
-            # rejection page until the cookies are purged. With a persistent
-            # profile the saved Google session must survive between runs, so
-            # only the poison-prone cookies are dropped; the full purge stays
-            # for fresh contexts.
-            if self._persistent:
-                try:
-                    for name in ("__Host-GAPS", "OTZ"):
-                        self._context.clear_cookies({"name": name})
-                    logger.info("Poison-prone cookies purged on open; session kept")
-                except Exception as exc:
-                    logger.warning("Cookie purge failed: %s", exc)
-            else:
+            # rejection page until the cookies are purged. A persistent
+            # profile keeps the saved Google session between runs, so its
+            # store is left intact; login_google purges and retries once if
+            # the stored session turns out to be poisoned. Fresh contexts
+            # are purged as before.
+            if not self._persistent:
                 try:
                     self._context.clear_cookies()
                     logger.info("Cookie store purged on open")
